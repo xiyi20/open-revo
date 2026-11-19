@@ -216,6 +216,36 @@ impl IteLightingManager {
 
     /// Static probe to determine if physical USB Lettering Logo (streamer hardware) is supported
     pub fn probe_usb_logo_supported() -> bool {
+        // 0. Manual Topology Override takes absolute priority
+        let cfg = crate::system::config::load_config();
+        if cfg.lighting.hardware_override.enabled {
+            if cfg.lighting.hardware_override.logo == "letter" {
+                return true;
+            } else if cfg.lighting.hardware_override.logo == "shield" || cfg.lighting.hardware_override.logo == "none" {
+                return false;
+            }
+        }
+
+        // If this machine has explicit EC Shield Logo hardware (e.g. Canglong ProjectID 25/26 or EC ModeIndex bit 0),
+        // any 7001 capability reporting logo is a shared-firmware false positive.
+        let project_id = crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_PROJECT_ID).unwrap_or(0);
+        if project_id == 25 || project_id == 26 {
+            return false;
+        }
+
+        let raw_kb_support = crate::driver::wmi_ec::wmi_read_ec(ADDR_SUPPORT_BYTE2).unwrap_or(0);
+        let is_single_zone = (raw_kb_support & 0x04) != 0;
+        let raw_mode_index = crate::driver::wmi_ec::wmi_read_ec(ADDR_MODE_INDEX).unwrap_or(0);
+        if (raw_mode_index & 0x01) == 0x01 && !is_single_zone {
+            return false;
+        }
+
+        if let Some(mba) = read_hklm_dword(r"SOFTWARE\OEM\GamingCenter2\Support", "MBALogo") {
+            if mba == 1 && !is_single_zone {
+                return false;
+            }
+        }
+
         // 1. Dedicated USB 7000 chip (e.g. Kuangshi 16 water-cooled series)
         if Self::open_hid_device(ITE_VID, ITE_PID_LIGHTBAR_HINGE, 0).is_some() {
             return true;
@@ -227,6 +257,7 @@ impl IteLightingManager {
     /// Invalidate and drop cached HID device handles (e.g. before sleep or upon error)
     pub fn invalidate_devices(&self) {
         crate::driver::ite_streamer::IteStreamerController::invalidate_probe_cache();
+        crate::system::model_engine::invalidate_lighting_contract_cache();
         *self.kb_dev.lock() = None;
         *self.lb_dev.lock() = None;
         *self.hinge_dev.lock() = None;
@@ -383,7 +414,9 @@ impl IteLightingManager {
 
     /// Apply Monochrome White Backlight level directly via Motherboard EC (for Thin & Light laptops)
     pub fn apply_monochrome_white_ec(&self, enabled: bool, brightness_idx: u8) -> bool {
-        self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        if enabled && brightness_idx > 0 {
+            self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
 
         // Branch 1: Declarative HAL / Thin & Light models (IP3, Baolongda, Xingyao, etc.)
         let hal = crate::hal::get_hardware_driver();
@@ -392,30 +425,25 @@ impl IteLightingManager {
             return hal.set_monochrome_backlight(lvl).is_ok();
         }
 
-        let cur_val = crate::driver::wmi_ec::wmi_read_ec(ADDR_BACKLIGHT_WHITE).unwrap_or(0);
-
-        if !enabled || brightness_idx == 0 {
-            // Set disable bit (Bit 1 = 1)
-            let target = cur_val | 0x02;
-            let ok = crate::driver::wmi_ec::wmi_write_ec(ADDR_BACKLIGHT_WHITE, target);
-            if let Some(cur_trigger_byte) = crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_TRIGGER_BYTE) {
-                let _ = crate::driver::wmi_ec::wmi_write_ec(crate::driver::wmi_ec::ADDR_TRIGGER_BYTE, cur_trigger_byte | 0x20);
+        // Branch 2: Tongfang EC Direct Monochrome White Backlight (e.g. Wujie 14X, 15X, CODE series)
+        // Hardware ground-truth:
+        // - OFF:   0x01 (Bit 0 mode enabled, brightness nibble = 0, no bit 1 cutoff)
+        // - LOW:   0x21 (Bit 5 = 50% PWM + Bit 0 base)
+        // - HIGH:  0x41 (Bit 6 = 100% PWM + Bit 0 base)
+        let target = if !enabled || brightness_idx == 0 {
+            0x01
+        } else {
+            match brightness_idx {
+                1 => 0x21,
+                _ => 0x41,
             }
-            crate::log_info!("LIGHTING_ARBITER", "Monochrome white backlight disabled (EC=0x{:02X}) -> ok={}", target, ok);
-            return ok;
-        }
-
-        // Map brightness index (1 -> 50% (0x20), 2..=4 -> 100% (0x40))
-        let level_step = match brightness_idx {
-            1 => 0x20,
-            _ => 0x40,
         };
-        let target = (cur_val & !0x02 & 0x0F) | level_step | 0x01;
+
         let ok = crate::driver::wmi_ec::wmi_write_ec(ADDR_BACKLIGHT_WHITE, target);
         if let Some(cur_trigger_byte) = crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_TRIGGER_BYTE) {
             let _ = crate::driver::wmi_ec::wmi_write_ec(crate::driver::wmi_ec::ADDR_TRIGGER_BYTE, cur_trigger_byte | 0x20);
         }
-        crate::log_info!("LIGHTING_ARBITER", "Monochrome white backlight set: level_idx={} (EC=0x{:02X}) -> ok={}", brightness_idx, target, ok);
+        crate::log_info!("LIGHTING_ARBITER", "Monochrome white backlight applied: on={}, level_idx={} (EC=0x{:02X}) -> ok={}", enabled && brightness_idx > 0, brightness_idx, target, ok);
         ok
     }
 
@@ -428,7 +456,10 @@ impl IteLightingManager {
         _speed_idx: u8,
         color_hex: &str,
     ) -> bool {
-        self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        let is_on = enabled && brightness_idx > 0;
+        if is_on {
+            self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
 
         // Branch 1: Declarative HAL / Non-Tongfang platforms (e.g. Baolongda MRID6)
         let hal = crate::hal::get_hardware_driver();
@@ -459,7 +490,7 @@ impl IteLightingManager {
 
         let mut new_bl_white = cur_bl_white;
         if is_on {
-            new_bl_white &= !0x02; // Bit 1 清零 = 启用背光供电
+            new_bl_white &= !0x03; // Bit 1 清零 = 启用背光供电; Bit 0 清零 = 确保单区全彩RGB模式(而非单白模式)
             new_bl_white &= 0x0F;  // 保留低 4 位，清零旧亮度高 4 位
             let high_nibble = match brightness_idx {
                 1 => 0x30,
@@ -537,7 +568,9 @@ impl IteLightingManager {
         direction_idx: u8,
         color_hex: &str,
     ) -> bool {
-        self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        if enabled && brightness_idx > 0 {
+            self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
 
         let contract = self.active_contract();
         if contract.backend == "None" || contract.keyboard_type == "None" {
@@ -583,7 +616,9 @@ impl IteLightingManager {
         color_hex: &str,
         zone_colors: Option<&[String; 4]>,
     ) -> bool {
-        self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        if enabled && brightness_idx > 0 {
+            self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         self.refresh_devices();
 
         // Hardware Power Guard: Ensure EC Backlight Disable Bit is cleared (0 = Enabled)
@@ -706,7 +741,9 @@ impl IteLightingManager {
         speed_idx: u8,
         color_hex: &str,
     ) -> bool {
-        self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        if enabled {
+            self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
 
         // Hardware Constitution Gate:
         if !self.is_coastline_allowed() {
@@ -735,7 +772,9 @@ impl IteLightingManager {
         speed_idx: u8,
         color_hex: &str,
     ) -> bool {
-        self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        if enabled {
+            self.is_sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
 
         // Hardware Constitution Gate:
         if !self.is_air_vent_allowed() {
@@ -763,9 +802,14 @@ impl IteLightingManager {
 
     /// Check if machine has motherboard EC-controlled A-Cover Logo
     pub fn is_ec_logo_supported() -> bool {
-        // Physical USB Lettering Logo hardware takes precedence
-        if Self::probe_usb_logo_supported() {
-            return false;
+        // 0. Manual Topology Override takes absolute priority
+        let cfg = crate::system::config::load_config();
+        if cfg.lighting.hardware_override.enabled {
+            if cfg.lighting.hardware_override.logo == "shield" {
+                return true;
+            } else if cfg.lighting.hardware_override.logo == "letter" || cfg.lighting.hardware_override.logo == "none" {
+                return false;
+            }
         }
 
         // SingleZone RGB or SingleColor keyboards physically wire registers 1897~1899 to keyboard backlighting PWM;
@@ -778,23 +822,28 @@ impl IteLightingManager {
             return false;
         }
 
-        // Check operating mode index bit 0 (official isSupportECALogo hardware capability bit)
+        // 1. Definite EC Shield Logo hardware: Canglong Series ProjectID 25, 26
+        let project_id = crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_PROJECT_ID).unwrap_or(0);
+        if project_id == 25 || project_id == 26 {
+            return true;
+        }
+
+        // 2. Check operating mode index bit 0 (official isSupportECALogo hardware capability bit)
         let raw_mode_index = crate::driver::wmi_ec::wmi_read_ec(ADDR_MODE_INDEX).unwrap_or(0);
         if (raw_mode_index & 0x01) == 0x01 {
             return true;
         }
 
-        // Check OEM registry Support\MBALogo
+        // 3. Check OEM registry Support\MBALogo
         if let Some(mba) = read_hklm_dword(r"SOFTWARE\OEM\GamingCenter2\Support", "MBALogo") {
             if mba == 1 {
                 return true;
             }
         }
 
-        // Check product project ID (e.g. Canglong Series ProjectID 25, 26)
-        let project_id = crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_PROJECT_ID).unwrap_or(0);
-        if project_id == 25 || project_id == 26 {
-            return true;
+        // 4. Physical USB Lettering Logo hardware takes precedence if no EC Logo feature is declared
+        if Self::probe_usb_logo_supported() {
+            return false;
         }
 
         false
@@ -872,16 +921,19 @@ impl IteLightingManager {
             let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_RED, 0);
             let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_GREEN, 0);
             let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_BLUE, 0);
-            let next_trigger = cur_trigger_byte & !0x80;
+            let next_trigger = (cur_trigger_byte & !0x80) | 0x40 | 0x20;
             let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_TRIGGER_BYTE, next_trigger);
             let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_CONTROL, cur_rgb_ctrl & 0xF8);
             crate::log_info!("ITE_LIGHTING", "A-Cover Logo EC synchronized: OFF (support_bit={})", support_bit);
         } else {
+            // Power rail guard: Ensure Bit 1 is cleared (0 = power rail enabled) and Bit 4 set (0x10 = commit enabled)
+            let new_bl_white = (cur_bl_white & !0x02) | 0x10;
+            let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_BACKLIGHT_WHITE, new_bl_white);
+
             let (r, g, b) = parse_hex_color(color_hex);
 
             match effect {
                 1 => {
-                    let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_TRIGGER_BYTE, cur_trigger_byte & !0x80);
                     let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_CONTROL, cur_rgb_ctrl & 0xF8);
 
                     let r_ec = ((r as u32 * 50) / 255).min(50) as u8;
@@ -891,11 +943,12 @@ impl IteLightingManager {
                     let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_RED, r_ec);
                     let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_GREEN, g_ec);
                     let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_BLUE, b_ec);
+
+                    // Pulse Logo Trigger (0x40) and PWM Latch (0x20), clear Rainbow (0x80)
+                    let next_trigger = (cur_trigger_byte & !0x80) | 0x40 | 0x20;
+                    let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_TRIGGER_BYTE, next_trigger);
                 }
                 2 => {
-                    let next_trigger = cur_trigger_byte & !0x80;
-                    let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_TRIGGER_BYTE, next_trigger);
-
                     // EC supports 7 fixed breathing colors:
                     //   1=White  2=Red  3=Green  4=Blue  5=Yellow  6=Purple  7=Cyan
                     // Map the user's arbitrary RGB to the nearest EC palette entry
@@ -925,6 +978,8 @@ impl IteLightingManager {
 
                     let new_rgb_ctrl = (cur_rgb_ctrl & 0xF8) | best_code;
                     let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_CONTROL, new_rgb_ctrl);
+                    let next_trigger = (cur_trigger_byte & !0x80) | 0x40 | 0x20;
+                    let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_TRIGGER_BYTE, next_trigger);
                     crate::log_info!(
                         "ITE_LIGHTING",
                         "EC Shield Logo Breathing: color=({},{},{}) -> palette_code={} (dist={})",
@@ -933,14 +988,14 @@ impl IteLightingManager {
                 }
                 _ => {
                     let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_RGB_CONTROL, cur_rgb_ctrl & 0xF8);
-                    let next_trigger = cur_trigger_byte | 0x80;
+                    let next_trigger = cur_trigger_byte | 0x80 | 0x40 | 0x20;
                     let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_TRIGGER_BYTE, next_trigger);
                 }
             }
 
             let new_mode_index = (cur_mode_index & 0x1F) | b_byte | support_bit;
             let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_MODE_INDEX, new_mode_index);
-            let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_BACKLIGHT_WHITE, cur_bl_white | 0x10);
+            let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_BACKLIGHT_WHITE, new_bl_white);
 
             crate::log_info!(
                 "ITE_LIGHTING",
@@ -970,10 +1025,25 @@ impl IteLightingManager {
             return false;
         }
 
-        // Hardware Ground-Truth Logo Routing:
-        // If this machine does NOT have physical USB Lettering Logo hardware, route to Motherboard EC PWM
-        if !Self::probe_usb_logo_supported() && Self::is_ec_logo_supported() {
+        // 1. Manual Topology Override Check
+        let cfg = crate::system::config::load_config();
+        if cfg.lighting.hardware_override.enabled {
+            if cfg.lighting.hardware_override.logo == "shield" {
+                return Self::sync_ec_logo(enabled, effect, brightness_idx, color_hex);
+            } else if cfg.lighting.hardware_override.logo == "none" {
+                return false;
+            }
+            // if "letter", proceed to USB HID dispatch below
+        }
+
+        // 2. Hardware Ground-Truth Logo Routing:
+        // If this machine has Motherboard EC PWM Logo, route to Motherboard EC PWM
+        if Self::is_ec_logo_supported() {
             return Self::sync_ec_logo(enabled, effect, brightness_idx, color_hex);
+        }
+
+        if !Self::probe_usb_logo_supported() {
+            return false;
         }
 
         self.refresh_devices();
@@ -1123,21 +1193,30 @@ impl IteLightingManager {
         if has_ec_logo {
             Self::sync_ec_logo(false, 1, 0, "#000000");
         }
+
+        // 无论各硬件通道执行了何种熄灯动作，最终必须严格确立处于睡眠状态
+        self.is_sleeping.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Restore all lighting zones to their saved preset states
     pub fn restore_all(&self) {
-        // Clear EC ADDR_BACKLIGHT_WHITE Bit 1 so hardware rail is active
+        let st = self.state.lock().clone();
+        // Hardware Rail Power Gate: Enable hardware rail if keyboard OR logo is active & bright;
+        // otherwise assert hardware rail cutoff (Bit 1 = 1) to prevent auto-light upon boot.
         if let Some(cur_bl) = crate::driver::wmi_ec::wmi_read_ec(ADDR_BACKLIGHT_WHITE) {
-            if (cur_bl & 0x02) != 0 {
-                let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_BACKLIGHT_WHITE, cur_bl & !0x02);
+            let target = if (st.kb_enabled && st.kb_brightness > 0) || (st.logo_enabled && st.logo_brightness > 0) {
+                cur_bl & !0x02
+            } else {
+                cur_bl | 0x02
+            };
+            if target != cur_bl {
+                let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_BACKLIGHT_WHITE, target);
+                if let Some(cur_trigger) = crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_TRIGGER_BYTE) {
+                    let _ = crate::driver::wmi_ec::wmi_write_ec(crate::driver::wmi_ec::ADDR_TRIGGER_BYTE, cur_trigger | 0x20);
+                }
             }
         }
-        if let Some(cur_trigger) = crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_TRIGGER_BYTE) {
-            let _ = crate::driver::wmi_ec::wmi_write_ec(crate::driver::wmi_ec::ADDR_TRIGGER_BYTE, cur_trigger | 0x20);
-        }
         self.refresh_devices();
-        let st = self.state.lock().clone();
         if self.has_keyboard_device() {
             if self.has_perkey_keyboard_device() {
                 if st.kb_engine == "hardware" {
@@ -1316,11 +1395,22 @@ impl IteLightingManager {
         let is_single_zone = (raw_kb_support & 0x04) != 0;
         let cur_st = self.state.lock().clone();
         let is_streamer = cur_st.kb_engine == "streamer";
+        let kb_is_on = cur_st.kb_enabled && cur_st.kb_brightness > 0;
 
         std::thread::spawn(move || {
             crate::log_info!("LIGHTING", "Startup Ceremony launched across detected hardware tier");
 
-            if has_perkey {
+            let logo_is_on = cur_st.logo_enabled && cur_st.logo_brightness > 0;
+            if !kb_is_on {
+                // If keyboard lighting is disabled by user, strictly respect preference and do NOT light up keyboard!
+                crate::log_info!("LIGHTING", "Startup Ceremony: keyboard is disabled in user presets, keeping keyboard dark");
+                if !logo_is_on {
+                    if let Some(cur_bl) = crate::driver::wmi_ec::wmi_read_ec(ADDR_BACKLIGHT_WHITE) {
+                        let _ = crate::driver::wmi_ec::wmi_write_ec(ADDR_BACKLIGHT_WHITE, cur_bl | 0x02);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+            } else if has_perkey {
                 // T1 旗舰全彩逐键：若为推流引擎，注入 60FPS 绚丽星光烟花流光 (Sparkle 111)；若为硬件 MCU，下发全彩波浪 (Wave 3)
                 if is_streamer {
                     let streamer = crate::driver::ite_streamer::get_global_streamer();
@@ -1449,10 +1539,10 @@ impl IteLightingManager {
 
         let auto_front = if Self::probe_lightbar_device_exists() { "present" } else { "none" }.to_string();
         let auto_amb = if Self::probe_hinge_device_exists() { "vent" } else { "none" }.to_string();
-        let auto_logo = if Self::probe_usb_logo_supported() {
-            "letter".to_string()
-        } else if Self::is_ec_logo_supported() {
+        let auto_logo = if Self::is_ec_logo_supported() {
             "shield".to_string()
+        } else if Self::probe_usb_logo_supported() {
+            "letter".to_string()
         } else {
             "none".to_string()
         };
@@ -1467,7 +1557,9 @@ impl IteLightingManager {
 
         let (kb_engine, kb_active, kb_fps) = match contract.keyboard_type.as_str() {
             "PerKey" => {
-                if cfg.lighting.kb_engine == "streamer" {
+                // "custom" runs on the same ITE streamer engine, so report the real
+                // runtime state (and real FPS) instead of a bogus "hardware" label.
+                if matches!(cfg.lighting.kb_engine.as_str(), "streamer" | "custom") {
                     let active = !is_sleep && streamer_running && streamer_params.enabled && streamer_params.brightness_pct > 0;
                     ("streamer".to_string(), active, if streamer_running { streamer_params.fps } else { 0 })
                 } else {

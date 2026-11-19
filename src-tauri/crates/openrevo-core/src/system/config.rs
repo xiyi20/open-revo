@@ -134,6 +134,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub saved_power_mode_on_battery: Option<u8>,
 
+    // Custom Global Shortcuts
+    #[serde(default)]
+    pub custom_shortcuts: Vec<crate::system::shortcuts::ShortcutBinding>,
+
     // Modern Standby & Sleep Guard (Windows S0ix Anti-Overheat)
     #[serde(default)]
     pub sleep_guard_enabled: bool,
@@ -173,6 +177,8 @@ pub struct AppConfig {
     pub balanced_gpu_dynamic_boost: bool,
     #[serde(default)]
     pub turbo_silent: bool,
+    #[serde(default)]
+    pub turbo_oc_enabled: bool,
 
     // CPU Custom Tuning Bounds & Margins (Persisted in config.json)
     #[serde(default = "default_cpu_temp_target_min")]
@@ -205,6 +211,10 @@ pub struct AppConfig {
     // Startup Window Visibility (Diagnosability override: CLI --visible or config.json)
     #[serde(default)]
     pub launch_visible: bool,
+
+    // Auto-Update Channel: "stable" (default) | "beta" (preview)
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
 
     // Window Presentation Mode on Wake/Restore: "remember" (default) | "mini" | "full"
     #[serde(default = "default_wake_window_mode")]
@@ -241,6 +251,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub widget_positions: std::collections::HashMap<String, (i32, i32)>,
 
+    // Persisted click-through / lock state for custom desktop widgets: plugin_id -> bool (true = locked/click-through)
+    #[serde(default)]
+    pub widget_click_through: std::collections::HashMap<String, bool>,
+
     // Currently active custom skin plugin ID (if any)
     #[serde(default)]
     pub active_skin: Option<String>,
@@ -273,7 +287,7 @@ fn default_gpu_offset_step() -> u32 { 5 }
 fn default_gpu_core_offset_max() -> i32 { 250 }
 fn default_gpu_mem_offset_max() -> i32 { 1000 }
 fn default_gpu_oc_core_mhz() -> i32 { 105 }
-fn default_gpu_oc_mem_mhz() -> i32 { 500 }
+fn default_gpu_oc_mem_mhz() -> i32 { 0 }
 
 fn default_cpu_temp_target_min() -> u8 { 85 }
 fn default_cpu_temp_target_max() -> u8 { 95 }
@@ -411,6 +425,13 @@ fn default_refresh_rate() -> u32 { 240 }
 fn default_osd_theme() -> String { "cinema".to_string() }
 fn default_osd_scale() -> String { "100%".to_string() }
 fn default_osd_position() -> String { "top-left".to_string() }
+pub fn default_update_channel() -> String {
+    if env!("CARGO_PKG_VERSION").contains('-') {
+        "beta".to_string()
+    } else {
+        "stable".to_string()
+    }
+}
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -475,6 +496,7 @@ impl Default for AppConfig {
             high_perf_scheme: true,
             preferred_power_scheme: None,
             saved_power_mode_on_battery: None,
+            custom_shortcuts: Vec::new(),
 
             sleep_guard_enabled: false,
             sleep_disconnect_net: false,
@@ -499,6 +521,7 @@ impl Default for AppConfig {
             active_profile_id: default_active_profile_id(),
             use_classic_webview: false,
             launch_visible: false,
+            update_channel: default_update_channel(),
             gpu_offset_step: default_gpu_offset_step(),
             gpu_core_offset_max: default_gpu_core_offset_max(),
             gpu_mem_offset_max: default_gpu_mem_offset_max(),
@@ -506,6 +529,7 @@ impl Default for AppConfig {
             gpu_oc_mem_mhz: default_gpu_oc_mem_mhz(),
             balanced_gpu_dynamic_boost: true,
             turbo_silent: false,
+            turbo_oc_enabled: false,
             cpu_temp_target_min: default_cpu_temp_target_min(),
             cpu_temp_target_max: default_cpu_temp_target_max(),
             cpu_pl4_margin: default_cpu_pl4_margin(),
@@ -520,6 +544,7 @@ impl Default for AppConfig {
             module_toggles: default_module_toggles(),
             custom_plugin_toggles: std::collections::HashMap::new(),
             widget_positions: std::collections::HashMap::new(),
+            widget_click_through: std::collections::HashMap::new(),
             active_skin: None,
             active_background: None,
             theme_mode: 0,
@@ -1249,7 +1274,17 @@ fn load_config_from_disk() -> AppConfig {
                 cfg.power_mode_ac = cfg.saved_power_mode_on_battery.filter(|v| (1..=4).contains(v))
                     .unwrap_or(if (1..=4).contains(&cfg.power_mode) { cfg.power_mode } else { 3 });
             }
+            // Self-healing: If user had active Custom mode (4), ensure AC target is strictly Custom (4)
+            // to prevent legacy defaults (mode 3) from pulling Custom back to Turbo on boot.
+            if cfg.power_mode == 4 && cfg.power_mode_ac != 4 {
+                cfg.power_mode_ac = 4;
+            }
             if cfg.power_mode_battery == 0 { cfg.power_mode_battery = if cfg.power_mode == 1 { 1 } else { 2 }; }
+            // Safety Guard: The legacy buggy default for gpu_oc_mem_mhz was 500 MHz, which caused
+            // GPU artifacting and crash on normal memory chips. Auto-heal legacy 500 back to 0 MHz.
+            if cfg.gpu_oc_mem_mhz == 500 {
+                cfg.gpu_oc_mem_mhz = 0;
+            }
             let profiles = list_profiles();
             if let Some(active) = profiles.iter().find(|p| p.id == cfg.active_profile_id).or_else(|| profiles.first()) {
                 cfg.active_profile_id = active.id.clone();

@@ -1,6 +1,5 @@
 #![recursion_limit = "256"]
 
-use parking_lot::Mutex;
 use std::sync::Arc;
 use tauri::Manager;
 
@@ -11,8 +10,9 @@ pub mod system;
 pub mod updater;
 
 pub use openrevo_core;
+pub use openrevo_core::{log_debug, log_error, log_info, log_warn};
 
-use crate::driver::ec_bridge::{EcBridge, SharedEcBridge};
+use crate::driver::ec_bridge::SharedEcBridge;
 use crate::driver::gpu_bridge::SharedGpuBridge;
 
 // Re-export common tray, window, and logger utilities for 100% backward compatibility
@@ -40,6 +40,21 @@ impl openrevo_core::CoreEventSink for TauriEventSink {
         crate::system::native_wry::broadcast_event(event, &payload);
 
         match event {
+            "fan-boost-changed" => {
+                if let Some(enabled) = payload.as_bool() {
+                    crate::update_tray_fan_boost(enabled);
+                    crate::system::slint_window::send_slint_ipc_message(serde_json::json!({
+                        "action": "sync_state",
+                        "fan_boost": enabled
+                    }));
+                }
+            }
+            "power-mode-changed" => {
+                let mode = payload.get("mode").and_then(|m| m.as_u64()).or_else(|| payload.as_u64());
+                if let Some(m) = mode {
+                    crate::update_tray_power_mode(m as u8);
+                }
+            }
             "win-lock-state-changed" => {
                 let locked = payload.as_bool().unwrap_or(false);
                 crate::system::osd_window::show_key_lock_toast("win", locked);
@@ -47,6 +62,14 @@ impl openrevo_core::CoreEventSink for TauriEventSink {
             "fn-lock-state-changed" => {
                 let locked = payload.as_bool().unwrap_or(false);
                 crate::system::osd_window::show_key_lock_toast("fn", locked);
+            }
+            "touchpad-state-changed" => {
+                let enabled = payload.as_bool().unwrap_or(true);
+                crate::system::osd_window::show_key_lock_toast("touchpad", !enabled);
+                crate::system::slint_window::send_slint_ipc_message(serde_json::json!({
+                    "action": "sync_state",
+                    "touchpad_locked": !enabled
+                }));
             }
             _ => {}
         }
@@ -102,6 +125,21 @@ impl openrevo_core::CoreEventSink for SlintDaemonEventSink {
     fn emit(&self, event: &str, payload: serde_json::Value) {
         crate::system::native_wry::broadcast_event(event, &payload);
         match event {
+            "fan-boost-changed" => {
+                if let Some(enabled) = payload.as_bool() {
+                    crate::update_tray_fan_boost(enabled);
+                    crate::system::slint_window::send_slint_ipc_message(serde_json::json!({
+                        "action": "sync_state",
+                        "fan_boost": enabled
+                    }));
+                }
+            }
+            "power-mode-changed" => {
+                let mode = payload.get("mode").and_then(|m| m.as_u64()).or_else(|| payload.as_u64());
+                if let Some(m) = mode {
+                    crate::update_tray_power_mode(m as u8);
+                }
+            }
             "win-lock-state-changed" => {
                 let locked = payload.as_bool().unwrap_or(false);
                 crate::system::osd_window::show_key_lock_toast("win", locked);
@@ -109,6 +147,14 @@ impl openrevo_core::CoreEventSink for SlintDaemonEventSink {
             "fn-lock-state-changed" => {
                 let locked = payload.as_bool().unwrap_or(false);
                 crate::system::osd_window::show_key_lock_toast("fn", locked);
+            }
+            "touchpad-state-changed" => {
+                let enabled = payload.as_bool().unwrap_or(true);
+                crate::system::osd_window::show_key_lock_toast("touchpad", !enabled);
+                crate::system::slint_window::send_slint_ipc_message(serde_json::json!({
+                    "action": "sync_state",
+                    "touchpad_locked": !enabled
+                }));
             }
             _ => {}
         }
@@ -142,7 +188,31 @@ impl openrevo_core::CoreEventSink for SlintDaemonEventSink {
     }
 }
 
+fn wait_for_relaunch_parent_exit() {
+    for arg in std::env::args().skip(1) {
+        if let Some(pid_str) = arg.strip_prefix("--relaunch-wait=") {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::Foundation::CloseHandle;
+                    use windows::Win32::System::Threading::{
+                        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+                    };
+                    if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                        if !handle.is_invalid() {
+                            let _ = WaitForSingleObject(handle, 5000);
+                            let _ = CloseHandle(handle);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+}
+
 pub fn run() {
+    wait_for_relaunch_parent_exit();
     std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0");
     let cfg = crate::system::config::load_config();
     if cfg.use_classic_webview {
@@ -150,6 +220,175 @@ pub fn run() {
     } else {
         run_slint_pure_daemon();
     }
+}
+
+fn core_pid_file_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("OpenRevo").join("core.pid")
+}
+
+pub fn write_core_pid_file() {
+    let path = core_pid_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, std::process::id().to_string());
+}
+
+pub fn remove_core_pid_file() {
+    let path = core_pid_file_path();
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        if content.trim().parse::<u32>().ok() == Some(std::process::id()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn try_wake_existing_core() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, FindWindowW, SendMessageTimeoutW, ASFW_ANY, SMTO_ABORTIFHUNG,
+        SMTO_BLOCK,
+    };
+
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+    for attempt in 0..6 {
+        if let Ok(hwnd) = FindWindowW(w!("OpenRevo_Tray_WndClass"), None) {
+            if !hwnd.0.is_null() {
+                let mut res: usize = 0;
+                let ok = SendMessageTimeoutW(
+                    hwnd,
+                    crate::system::win32_tray::WM_TRAY_WAKE_INSTANCE,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    1500,
+                    Some(&mut res),
+                );
+                if ok.0 != 0 {
+                    return true;
+                }
+                crate::log_warn!("SINGLE_INST", "Existing tray window did not respond to SendMessageTimeoutW.");
+                return false;
+            }
+        }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+unsafe fn terminate_hung_core_by_pid() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE,
+    };
+
+    let Ok(pid_str) = std::fs::read_to_string(core_pid_file_path()) else {
+        return false;
+    };
+    let Ok(pid) = pid_str.trim().parse::<u32>() else {
+        return false;
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+
+    let Ok(handle) = OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+        false,
+        pid,
+    ) else {
+        crate::log_warn!("SINGLE_INST", "Cannot open hung Core PID {} (possibly elevated).", pid);
+        return false;
+    };
+    if handle.is_invalid() {
+        return false;
+    }
+
+    let mut exe_buf = [0u16; 1024];
+    let mut len = exe_buf.len() as u32;
+    let is_same_exe = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        windows::core::PWSTR(exe_buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok()
+        && std::env::current_exe().ok().map_or(false, |cur| {
+            let target = String::from_utf16_lossy(&exe_buf[..len as usize]);
+            std::path::Path::new(&target)
+                .file_name()
+                .map_or(false, |name| Some(name) == cur.file_name())
+        });
+
+    let terminated = if is_same_exe {
+        crate::log_warn!("SINGLE_INST", "Terminating hung Core PID {} for clean recovery...", pid);
+        let ok = TerminateProcess(handle, 1).is_ok();
+        if ok {
+            let _ = WaitForSingleObject(handle, 3000);
+        }
+        ok
+    } else {
+        false
+    };
+
+    let _ = CloseHandle(handle);
+    terminated
+}
+
+#[cfg(windows)]
+unsafe fn acquire_single_instance_or_recover() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let mutex_name = w!("Local\\OpenRevo_Core_SingleInstance_Mutex");
+
+    for attempt in 0..2 {
+        match CreateMutexW(None, true, mutex_name) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                } else {
+                    write_core_pid_file();
+                    return Some(handle);
+                }
+            }
+            Err(err) => {
+                let code = err.code();
+                if code != ERROR_ACCESS_DENIED.into() && code != ERROR_ALREADY_EXISTS.into() {
+                    crate::log_warn!("SINGLE_INST", "CreateMutexW unexpected error: {:?}", err);
+                    return None;
+                }
+            }
+        }
+
+        crate::log_info!("SINGLE_INST", "Another instance detected. Attempting wake & liveness probe...");
+        if try_wake_existing_core() {
+            crate::log_info!("SINGLE_INST", "Existing Core responded and woke UI. Exiting duplicate instance.");
+            return None;
+        }
+
+        if attempt == 0 && terminate_hung_core_by_pid() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        }
+
+        crate::log_warn!("SINGLE_INST", "Existing Core did not respond and could not be recovered. Exiting duplicate instance.");
+        return None;
+    }
+
+    None
 }
 
 fn run_slint_pure_daemon() {
@@ -164,29 +403,14 @@ fn run_slint_pure_daemon() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    // 0. Single Instance Lock (Native Win32 Mutex)
-    unsafe {
-        use windows::Win32::System::Threading::CreateMutexW;
-        use windows::Win32::Foundation::GetLastError;
-        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
-        use windows::core::w;
-
-        let _mutex = CreateMutexW(None, true, w!("Global\\OpenRevo_Core_SingleInstance_Mutex"));
-        if GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
-            crate::log_info!("SINGLE_INST", "Another instance running. Sending wake message to existing instance...");
-            if let Ok(hwnd) = FindWindowW(w!("OpenRevo_Tray_WndClass"), None) {
-                if !hwnd.0.is_null() {
-                    let _ = PostMessageW(
-                        hwnd,
-                        crate::system::win32_tray::WM_TRAY_WAKE_INSTANCE,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                }
-            }
-            return;
+    // 0. Single Instance Lock (Native Win32 Mutex + Liveness Probe + Hung Core Recovery)
+    #[cfg(windows)]
+    let _single_instance_mutex = unsafe {
+        match acquire_single_instance_or_recover() {
+            Some(handle) => handle,
+            None => return,
         }
-    }
+    };
 
     // 1. Install unconditional emergency panic hook immediately on process startup
     crate::system::logger::install_panic_hook();
@@ -235,11 +459,11 @@ fn run_slint_pure_daemon() {
 
     // 8. WMI Physical ACPI Key Listener (Q-Key, Fn+1)
     if !crate::hal::platform_probe::is_ultrabook() && crate::hal::platform_probe::has_acpi_physical_key_events() {
-        crate::driver::wmi_event_listener::start_wmi_event_listener(None, ec_for_wmi);
+        crate::driver::wmi_event_listener::start_wmi_event_listener(ec_for_wmi);
     }
 
     // 9. Touchpad Hardware Listener
-    crate::system::device_switches::start_touchpad_listener(None);
+    crate::system::device_switches::start_touchpad_listener();
 
     // 10. Hardware State Watcher (Bluetooth, Wi-Fi, Camera)
     crate::system::device_switches::start_hardware_state_watcher(None, ec_for_watcher);
@@ -330,7 +554,7 @@ pub fn run_tauri_runtime() {
 
     // Step 2: Initialize EC driver bridge
     let ec_instance: SharedEcBridge = crate::system::boot_trace::boot_scope("Step 2: EcBridge Auto-load", || {
-        Arc::new(Mutex::new(EcBridge::auto_load()))
+        crate::driver::ec_bridge::get_global_ec()
     });
 
     // Step 3: Initialize GPU telemetry bridge
@@ -385,6 +609,7 @@ pub fn run_tauri_runtime() {
             commands::hardware_cmd::set_fan_boost,
             commands::hardware_cmd::set_battery_limit,
             commands::hardware_cmd::switch_refresh_rate,
+            commands::hardware_cmd::toggle_screen_flip,
             commands::hardware_cmd::get_display_monitors,
             commands::hardware_cmd::set_display_monitor_refresh_rate,
             commands::hardware_cmd::set_auto_min_refresh_on_battery,
@@ -474,6 +699,7 @@ pub fn run_tauri_runtime() {
             commands::hardware_cmd::reset_custom_profile_to_defaults,
             commands::hardware_cmd::apply_custom_profile,
             commands::hardware_cmd::apply_fan_curve_live,
+            commands::hardware_cmd::apply_fan_curve_linked,
             commands::hardware_cmd::toggle_fan_isolated_output,
             commands::hardware_cmd::toggle_fan_ramp_rate,
             commands::hardware_cmd::toggle_fan_curve_control,
@@ -608,13 +834,13 @@ pub fn run_tauri_runtime() {
             commands::power_cmd::get_turbo_submode_state,
             commands::power_cmd::set_turbo_submode,
             commands::power_cmd::apply_turbo_profile,
+            commands::power_cmd::set_turbo_oc_enabled,
             commands::tuning_cmd::apply_gpu_oc,
             commands::tuning_cmd::get_gpu_oc_state,
         ])
         .setup(move |app| {
             openrevo_core::set_global_event_sink(Arc::new(TauriEventSink::new(app.handle().clone())));
             crate::system::boot_trace::boot_log("SETUP", "Tauri setup closure entered");
-            crate::system::actuator::UnifiedPowerActuator::global().bind_app_handle(app.handle().clone());
             crate::system::webview_orchestrator::WebviewOrchestrator::global().bind_app_handle(app.handle().clone());
 
             // Step 6.1: Initialize main WebviewWindow (positioning above taskbar)
@@ -665,12 +891,12 @@ pub fn run_tauri_runtime() {
                     crate::system::boot_trace::boot_log("LISTENER_BYPASS", "Ultrabook detected: AcpiTest_EventULong companion listener bypassed.");
                     return;
                 }
-                crate::driver::wmi_event_listener::start_wmi_event_listener(Some(app.handle().clone()), ec_for_wmi);
+                crate::driver::wmi_event_listener::start_wmi_event_listener(ec_for_wmi);
             });
 
             // Step 6.6: Start dedicated Precision Touchpad registry listener for hardware Fn+F5 sync
             crate::system::boot_trace::boot_scope("Step 6.6: Touchpad Listener", || {
-                crate::system::device_switches::start_touchpad_listener(Some(app.handle().clone()));
+                crate::system::device_switches::start_touchpad_listener();
             });
 
             // Step 6.7: Start dedicated background watcher for external Bluetooth, Wi-Fi, and Camera state changes

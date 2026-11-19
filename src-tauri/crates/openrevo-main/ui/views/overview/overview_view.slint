@@ -34,11 +34,19 @@ export component DashboardOverviewView inherits Rectangle {
     in-out property <int> tgp_target: 175;
     in-out property <string> power_target_text: "";
     in-out property <bool> is_power_mode_restricted: false;
+    in-out property <bool> turbo_submode_supported: false;
+    in-out property <bool> turbo_silent: false;
+    in-out property <bool> gpu_oc_on: false;
     callback set_power_mode(int);
+    callback apply_turbo_silent(bool);
+    callback toggle_gpu_oc();
     callback open_custom_tuning();
 
     // Quick Actions Props & Callbacks
     in-out property <bool> fan_boost: false;
+    in-out property <bool> has_fan_boost: true;
+    in-out property <bool> is_bld_fan_lock: false;
+    in-out property <int> bld_fan_rpm: 5800;
     in-out property <bool> auto_min_hz: true;
     in-out property <OsdConfigData> osd_config: {
         enabled: true,
@@ -47,6 +55,8 @@ export component DashboardOverviewView inherits Rectangle {
         position: "top-left"
     };
     callback toggle_fan_boost();
+    callback toggle_bld_fan_lock(int);
+    callback change_bld_fan_rpm(int);
     callback toggle_auto_min_hz();
     callback change_osd_theme(string);
     callback change_osd_scale(string);
@@ -111,16 +121,26 @@ export component DashboardOverviewView inherits Rectangle {
             tgp_target: root.tgp_target;
             power_target_text: root.power_target_text;
             is_restricted: root.is_power_mode_restricted;
+            turbo_submode_supported: root.turbo_submode_supported;
+            turbo_silent: root.turbo_silent;
+            gpu_oc_on: root.gpu_oc_on;
             set_power_mode(mode) => { root.set_power_mode(mode); }
+            apply_turbo_silent(silent) => { root.apply_turbo_silent(silent); }
+            toggle_gpu_oc => { root.toggle_gpu_oc(); }
             open_custom_tuning => { root.open_custom_tuning(); }
         }
 
         // 3. Quick Actions (Height: 74px)
         DashboardQuickActions {
             fan_boost: root.fan_boost;
+            has_fan_boost: root.has_fan_boost;
+            is_bld_fan_lock: root.is_bld_fan_lock;
+            bld_fan_rpm <=> root.bld_fan_rpm;
             auto_min_hz: root.auto_min_hz;
             osd_config: root.osd_config;
             toggle_fan_boost => { root.toggle_fan_boost(); }
+            toggle_bld_fan_lock(rpm) => { root.toggle_bld_fan_lock(rpm); }
+            change_bld_fan_rpm(rpm) => { root.change_bld_fan_rpm(rpm); }
             toggle_auto_min_hz => { root.toggle_auto_min_hz(); }
             change_osd_theme(t) => { root.change_osd_theme(t); }
             change_osd_scale(s) => { root.change_osd_scale(s); }

@@ -1,3 +1,4 @@
+use slint::ComponentHandle;
 use crate::MainWindow;
 
 pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
@@ -43,6 +44,12 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
     if let Some(gr) = val.get("gpu_rpm").and_then(|v| v.as_i64()) {
         ui.set_gpu_rpm(gr as i32);
     }
+    if let Some(lbl) = val.get("telemetry_total_label").and_then(|v| v.as_str()) {
+        ui.set_telemetry_total_label(lbl.into());
+    }
+    if let Some(tw) = val.get("telemetry_total_watts").and_then(|v| v.as_str()) {
+        ui.set_telemetry_total_watts(tw.into());
+    }
 
     if let Some(vt) = val.get("vram_text").and_then(|v| v.as_str()) {
         ui.set_vram_text(vt.into());
@@ -80,16 +87,7 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
     if let Some(mon) = val.get("monitor_name").and_then(|v| v.as_str()) {
         ui.set_monitor_name(mon.into());
     }
-    if let Some(r1_arr) = val.get("rates_row1").and_then(|v| v.as_array()) {
-        let r1: Vec<i32> = r1_arr.iter().filter_map(|r| r.as_i64().map(|v| v as i32)).collect();
-        if !r1.is_empty() {
-            ui.set_rates_row1(slint::ModelRc::new(slint::VecModel::from(r1)));
-        }
-    }
-    if let Some(r2_arr) = val.get("rates_row2").and_then(|v| v.as_array()) {
-        let r2: Vec<i32> = r2_arr.iter().filter_map(|r| r.as_i64().map(|v| v as i32)).collect();
-        ui.set_rates_row2(slint::ModelRc::new(slint::VecModel::from(r2)));
-    }
+    super::update_refresh_rates(val, ui);
     if let Some(h) = val.get("has_secondary_monitor").and_then(|v| v.as_bool()) {
         ui.set_has_secondary_monitor(h);
     }
@@ -103,6 +101,17 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
         if !text.is_empty() {
             ui.set_custom_status_text(text.into());
         }
+    }
+    if let Some(oi) = val.get("oem_installed").and_then(|v| v.as_bool()) {
+        ui.set_oem_installed(oi);
+    }
+    if let Some(orun) = val.get("oem_running").and_then(|v| v.as_bool()) {
+        ui.set_oem_running(orun);
+    }
+
+    if ui.window().is_visible() {
+        ui.set_redraw_tick(ui.get_redraw_tick().wrapping_add(1));
+        ui.window().request_redraw();
     }
 
     true

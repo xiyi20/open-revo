@@ -183,13 +183,17 @@ pub fn is_thin_and_light_or_pure_igpu() -> bool {
         return true;
     }
 
-    // 2. Driver backend check
-    let hal = crate::hal::get_hardware_driver();
-    if hal.kind() != crate::hal::DriverKind::TongfangAcpi {
-        return true;
+    // 2. Declarative model manifest form factor check
+    if let Some(manifest) = crate::hal::declarative::load_matched_manifest() {
+        if manifest.identity.form_factor == "thin_light" || manifest.identity.form_factor == "ultrabook" {
+            return true;
+        }
+        if manifest.identity.form_factor == "gaming" {
+            return false;
+        }
     }
 
-    // 3. Physical discrete GPU presence check
+    // 3. Physical discrete GPU presence check: pure iGPU without dGPU is always treated as thin-and-light power topology
     if !check_dgpu_present() {
         return true;
     }
@@ -321,6 +325,9 @@ fn set_power_mode_internal_impl(
         cfg.power_mode_ac = mode;
     } else {
         cfg.power_mode_battery = mode;
+    }
+    if mode == 3 || mode == 4 {
+        cfg.power_mode_ac = mode;
     }
     crate::system::config::save_config(&cfg);
     crate::update_tray_power_mode(mode);
@@ -1147,7 +1154,50 @@ pub fn apply_turbo_profile(
 
     // A failure here emits nothing; the target stays persisted as the user's
     // preference for the next mode-3 entry.
-    let state = apply_turbo_submode_and_persist(silent)?;
-    emit_confirmed_turbo_submode(&state);
+    let state = match apply_turbo_submode_and_persist(silent) {
+        Ok(st) => {
+            emit_confirmed_turbo_submode(&st);
+            st
+        }
+        Err(e) => {
+            crate::log_warn!("POWER_CMD", "apply_turbo_submode_and_persist failed: {}", e);
+            TurboSubmodeState {
+                supported: true,
+                silent,
+            }
+        }
+    };
     Ok(state)
+}
+
+#[tauri::command]
+pub fn set_turbo_oc_enabled(enabled: bool, app: AppHandle) -> Result<bool, String> {
+    let mut cfg = crate::system::config::load_config();
+    cfg.turbo_oc_enabled = enabled;
+    crate::system::config::save_config(&cfg);
+
+    if cfg.power_mode == 3 && crate::driver::gpu_bridge::is_nvidia_dgpu_available() {
+        let (core, mem) = if enabled {
+            (
+                cfg.gpu_oc_core_mhz.clamp(0, 250),
+                cfg.gpu_oc_mem_mhz.clamp(0, 1000),
+            )
+        } else {
+            (0, 0)
+        };
+        let _ = crate::commands::tuning_cmd::apply_gpu_oc(core, mem);
+        let _ = app.emit(
+            "gpu-clock-offsets-changed",
+            serde_json::json!({
+                "core_offset_mhz": core,
+                "mem_offset_mhz": mem
+            }),
+        );
+    }
+    let _ = app.emit(
+        "turbo-oc-changed",
+        serde_json::json!({ "enabled": enabled }),
+    );
+    crate::system::slint_window::sync::sync_slint_power_state();
+    Ok(enabled)
 }

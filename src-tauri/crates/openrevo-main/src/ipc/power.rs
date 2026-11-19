@@ -3,6 +3,9 @@ use crate::{MainWindow, PowerSchemeItem};
 pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
     match action {
         "sync_power_settings" => {
+            if let Some(pm) = val.get("power_mode").and_then(|v| v.as_i64()) {
+                ui.set_power_mode(pm as i32);
+            }
             if let Some(bp) = val.get("battery_percent").and_then(|v| v.as_i64()) {
                 ui.set_battery_percent(bp as i32);
             }
@@ -14,6 +17,15 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
             }
             if let Some(tl) = val.get("is_thin_and_light").and_then(|v| v.as_bool()) {
                 ui.set_is_thin_and_light(tl);
+            }
+            if let Some(t_sup) = val.get("turbo_submode_supported").and_then(|v| v.as_bool()) {
+                ui.set_turbo_submode_supported(t_sup);
+            }
+            if let Some(t_sil) = val.get("turbo_silent").and_then(|v| v.as_bool()) {
+                ui.set_turbo_silent(t_sil);
+            }
+            if let Some(oc) = val.get("gpu_oc_on").and_then(|v| v.as_bool()) {
+                ui.set_gpu_oc_on(oc);
             }
             if let Some(bm) = val.get("battery_mode").and_then(|v| v.as_str()) {
                 ui.set_battery_mode(bm.into());
@@ -122,6 +134,21 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
             }
             if let Some(msg) = val.get("restore_plan_msg").and_then(|v| v.as_str()) {
                 ui.set_restore_plan_msg(msg.into());
+            }
+            true
+        }
+        "sync_power_targets" => {
+            if let Some(mode) = val.get("power_mode").and_then(|v| v.as_i64()) {
+                ui.set_power_mode(mode as i32);
+            }
+            if let Some(pl1) = val.get("pl1_target").and_then(|v| v.as_i64()) {
+                ui.set_pl1_target(pl1 as i32);
+            }
+            if let Some(tgp) = val.get("tgp_target").and_then(|v| v.as_i64()) {
+                ui.set_tgp_target(tgp as i32);
+            }
+            if let Some(txt) = val.get("power_target_text").and_then(|v| v.as_str()) {
+                ui.set_power_target_text(txt.into());
             }
             true
         }

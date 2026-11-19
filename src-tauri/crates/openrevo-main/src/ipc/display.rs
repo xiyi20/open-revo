@@ -3,6 +3,21 @@ use crate::MainWindow;
 pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
     match action {
         "sync_display_state" => {
+            if let Some(gm) = val.get("gpu_mode").and_then(|v| v.as_str()) {
+                ui.set_gpu_mode(gm.into());
+            }
+            if let Some(tri) = val.get("is_tri_mode").and_then(|v| v.as_bool()) {
+                ui.set_is_tri_mode(tri);
+            }
+            if let Some(locked) = val.get("is_safety_locked").and_then(|v| v.as_bool()) {
+                ui.set_is_safety_locked(locked);
+            }
+            if let Some(intel) = val.get("is_intel").and_then(|v| v.as_bool()) {
+                ui.set_is_intel(intel);
+            }
+            if let Some(reason) = val.get("igpu_lock_reason").and_then(|v| v.as_str()) {
+                ui.set_igpu_lock_reason(reason.into());
+            }
             if let Some(en) = val.get("tuning_enabled").and_then(|v| v.as_bool()) {
                 ui.set_tuning_enabled(en);
             }
@@ -62,19 +77,19 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
             if let Some(mon) = val.get("monitor_name").and_then(|v| v.as_str()) {
                 ui.set_monitor_name(mon.into());
             }
+            if let Some(sup) = val.get("miniled_supported").and_then(|v| v.as_bool()) {
+                ui.set_miniled_supported(sup);
+            }
+            if let Some(en) = val.get("miniled_enabled").and_then(|v| v.as_bool()) {
+                ui.set_miniled_enabled(en);
+            }
             if let Some(hz) = val.get("refresh_rate").and_then(|v| v.as_i64()) {
                 ui.set_refresh_rate(hz as i32);
             }
-            if let Some(r1_arr) = val.get("rates_row1").and_then(|v| v.as_array()) {
-                let r1: Vec<i32> = r1_arr.iter().filter_map(|r| r.as_i64().map(|v| v as i32)).collect();
-                if !r1.is_empty() {
-                    ui.set_rates_row1(slint::ModelRc::new(slint::VecModel::from(r1)));
-                }
+            if let Some(b) = val.get("brightness").and_then(|v| v.as_i64()) {
+                ui.set_brightness(b as i32);
             }
-            if let Some(r2_arr) = val.get("rates_row2").and_then(|v| v.as_array()) {
-                let r2: Vec<i32> = r2_arr.iter().filter_map(|r| r.as_i64().map(|v| v as i32)).collect();
-                ui.set_rates_row2(slint::ModelRc::new(slint::VecModel::from(r2)));
-            }
+            super::update_refresh_rates(val, ui);
             if let Some(h) = val.get("has_secondary_monitor").and_then(|v| v.as_bool()) {
                 ui.set_has_secondary_monitor(h);
             }

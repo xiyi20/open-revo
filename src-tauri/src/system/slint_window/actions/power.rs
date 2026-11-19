@@ -1,4 +1,5 @@
 use tauri::AppHandle;
+use tauri::Emitter;
 use tauri::Manager;
 use super::super::sync::{sync_slint_power_schemes, sync_slint_power_state};
 
@@ -85,6 +86,10 @@ pub fn handle(action: &str, val: &serde_json::Value, app: Option<&AppHandle>) ->
                 let is_thin_and_light = crate::commands::power_cmd::is_thin_and_light_or_pure_igpu();
                 let is_dc = crate::commands::power_cmd::is_dc_round_plugged_in();
                 let mut cfg = crate::system::config::load_config();
+                if let Some(silent) = val.get("silent").and_then(|v| v.as_bool()) {
+                    cfg.turbo_silent = silent;
+                    let _ = crate::system::config::save_config(&cfg);
+                }
 
                 if !is_thin_and_light && (mode_u8 == 3 || mode_u8 == 4) && !is_dc && !cfg.unlock_battery_power_limit {
                     crate::log_warn!(
@@ -194,6 +199,62 @@ pub fn handle(action: &str, val: &serde_json::Value, app: Option<&AppHandle>) ->
                 Err(e) => format!("修复失败: {}", e),
             };
             sync_slint_power_schemes(Some(&msg));
+            true
+        }
+        "apply_turbo_profile" => {
+            if let Some(silent) = val.get("silent").and_then(|v| v.as_bool()) {
+                let mut cfg = crate::system::config::load_config();
+                cfg.turbo_silent = silent;
+                let _ = crate::system::config::save_config(&cfg);
+                if let Some(app) = app {
+                    let ec_state: tauri::State<crate::driver::ec_bridge::SharedEcBridge> = app.state();
+                    let _ = crate::commands::power_cmd::apply_turbo_profile(silent, app.clone(), ec_state);
+                }
+                sync_slint_power_state();
+                super::super::sync::sync_slint_power_targets(3);
+            }
+            true
+        }
+        // 狂暴档 GPU OC 胶囊：持久化保存 turbo_oc_enabled，并在当前处于狂暴档时立即下发
+        "toggle_gpu_oc" => {
+            if let Some(enabled) = val.get("enabled").and_then(|v| v.as_bool()) {
+                let mut cfg = crate::system::config::load_config();
+                cfg.turbo_oc_enabled = enabled;
+                let _ = crate::system::config::save_config(&cfg);
+
+                if cfg.power_mode == 3 && crate::driver::gpu_bridge::is_nvidia_dgpu_available() {
+                    let (core, mem) = if enabled {
+                        (
+                            cfg.gpu_oc_core_mhz.clamp(0, 250),
+                            cfg.gpu_oc_mem_mhz.clamp(0, 1000),
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    match crate::commands::tuning_cmd::apply_gpu_oc(core, mem) {
+                        Ok(()) => {
+                            crate::log_info!("SLINT_POWER", "Turbo GPU OC toggled to {} (core={}, mem={})", enabled, core, mem);
+                        }
+                        Err(e) => {
+                            crate::log_warn!("SLINT_POWER", "apply_gpu_oc({}, {}) failed: {}", core, mem, e);
+                        }
+                    }
+                }
+                if let Some(app) = app {
+                    let _ = app.emit(
+                        "turbo-oc-changed",
+                        serde_json::json!({ "enabled": enabled }),
+                    );
+                    let _ = app.emit(
+                        "gpu-clock-offsets-changed",
+                        serde_json::json!({
+                            "core_offset_mhz": if enabled && cfg.power_mode == 3 { cfg.gpu_oc_core_mhz } else { 0 },
+                            "mem_offset_mhz": if enabled && cfg.power_mode == 3 { cfg.gpu_oc_mem_mhz } else { 0 }
+                        }),
+                    );
+                }
+                sync_slint_power_state();
+            }
             true
         }
         _ => false,

@@ -315,28 +315,7 @@ pub fn apply_custom_profile(
 
 /// Dispatches custom profile SPL/sPPT/Temp parameters to declarative hardware (e.g. Baolongda MRID6/BM5235)
 pub fn sync_custom_profile_to_declarative_hardware(profile: &crate::system::config::CustomProfileConfig) {
-    if let Some(manifest) = crate::hal::declarative::load_matched_manifest() {
-        if manifest.id.contains("bld") {
-            let p1 = (profile.cpu_pl1_watts as u8).clamp(25, 120);
-            let p2 = (profile.cpu_pl2_watts as u8).clamp(25, 140);
-            let temp = (profile.cpu_temp_target as u8).clamp(70, 100);
-            let _ = crate::hal::declarative::invoke_raw_mailbox(&[0, 251, 0, 23, 2, p1]);
-            let _ = crate::hal::declarative::invoke_raw_mailbox(&[0, 251, 0, 23, 3, p2]);
-            if profile.cpu_temp_target_enabled {
-                let _ = crate::hal::declarative::invoke_raw_mailbox(&[0, 251, 0, 23, 4, temp]);
-            }
-            if profile.fan_isolated_output || profile.fan_curve_enabled {
-                crate::driver::bld_driver_mgr::set_bld_fan_curve(
-                    profile.cpu_fan_curve.clone(),
-                    profile.gpu_fan_curve.clone(),
-                    profile.fan_ramp_rate,
-                    profile.fan_ramp_speed_ms,
-                );
-                crate::log_info!("EC_TUNING", "BLD synced custom fan curve to 1Hz heartbeat arbiter");
-            }
-            crate::log_info!("EC_TUNING", "BLD synced custom profile: SPL={}W, sPPT={}W, Temp={}°C", p1, p2, temp);
-        }
-    }
+    crate::system::power::ec_mode::sync_custom_profile_to_declarative_hardware(profile);
 }
 
 pub fn apply_fan_curve_live_internal(
@@ -373,13 +352,42 @@ pub fn apply_fan_curve_live_internal(
         }
     }
 
-    crate::driver::wmi_ec::set_custom_mode_ec(true);
-    crate::driver::wmi_ec::set_fan_isolated_output(true);
+    let linked_channels = !crate::hal::declarative::load_matched_manifest()
+        .map(|m| m.capabilities.fan_independent_channels)
+        .unwrap_or(true);
 
-    let table = crate::system::power_mode::build_custom_fan_table(&cpu_curve, &gpu_curve);
+    crate::driver::wmi_ec::set_custom_mode_ec(true);
+    // 联动通道机型（无独显薄本）：保持清除隔离位，副扇才会跟随 CPU 表
+    // 独立通道机型：置起隔离位（主副扇各走各的表）
+    crate::driver::wmi_ec::set_fan_isolated_output(!linked_channels);
+
+    let (cpu_ref, gpu_ref) = if linked_channels {
+        (&cpu_curve, &cpu_curve)
+    } else {
+        (&cpu_curve, &gpu_curve)
+    };
+    let table = crate::system::power_mode::build_custom_fan_table(cpu_ref, gpu_ref);
     crate::system::power_mode::apply_fan_table_to_ec(&table);
 
     Ok(())
+}
+
+/// 联动风扇曲线（不置隔离位）。
+///
+/// 无独显机型（`discrete_gpu: false`）没有可用的第二通道温度源 —— 本机
+/// `0x044F` 恒为 0。一旦 `0x07C5` bit7（独立输出）被置起，EC 会用 GPU 表驱动
+/// 副扇，而 GPU 表永远停在第 0 档；第 0 档按固件硬规则必须是 0x00（零转待机），
+/// 于是副扇停转且再也起不来。
+///
+/// 本命令把同一条曲线同时写进两个通道，统一走 `apply_fan_curve_live_internal` 下发，
+/// 其内部已自适应机型 `fan_independent_channels`，单通道机型自动保持清除隔离位。
+#[tauri::command]
+pub fn apply_fan_curve_linked(
+    app: AppHandle,
+    _ec_state: State<'_, SharedEcBridge>,
+    curve: Vec<crate::system::config::FanCurvePoint>,
+) -> Result<(), String> {
+    apply_fan_curve_live_internal(Some(&app), curve.clone(), curve)
 }
 
 #[tauri::command]
@@ -435,6 +443,15 @@ pub fn toggle_fan_isolated_output_internal(
             let _ = app.emit("fan-boost-changed", false);
             let _ = app.emit("physical-fan-boost-switched", false);
         }
+    }
+
+    let linked_channels = !crate::hal::declarative::load_matched_manifest()
+        .map(|m| m.capabilities.fan_independent_channels)
+        .unwrap_or(true);
+    if linked_channels {
+        crate::log_warn!("EC_TUNING", "toggle_fan_isolated_output: Ignored isolated toggle for linked fan channel model to prevent secondary fan stall");
+        crate::driver::wmi_ec::set_fan_isolated_output(false);
+        return Ok(false);
     }
 
     if enable {
@@ -1376,5 +1393,13 @@ pub fn apply_gpu_oc(core_mhz: i32, mem_mhz: i32) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_gpu_oc_state() -> Result<(i32, i32), String> {
+    let cfg = crate::system::config::load_config();
+    if cfg.power_mode == 3 && cfg.turbo_oc_enabled {
+        let offsets = crate::driver::nvapi::get_gpu_clock_offsets().unwrap_or((0, 0));
+        if offsets.0 > 0 || offsets.1 > 0 {
+            return Ok(offsets);
+        }
+        return Ok((cfg.gpu_oc_core_mhz, cfg.gpu_oc_mem_mhz));
+    }
     Ok(crate::driver::nvapi::get_gpu_clock_offsets().unwrap_or((0, 0)))
 }

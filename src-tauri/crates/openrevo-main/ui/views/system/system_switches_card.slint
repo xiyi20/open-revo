@@ -28,6 +28,7 @@ export component SystemSwitchesCard inherits Rectangle {
         mode: "appdata"
     };
     callback open_user_data_dir();
+    callback open_log_file();
     callback request_migrate_data();
     callback request_clear_data();
 
@@ -42,7 +43,7 @@ export component SystemSwitchesCard inherits Rectangle {
     callback refresh_power_schemes();
 
     // 8. Software Version & Updater
-    in-out property <string> app_version: "v0.9.7";
+    in-out property <string> app_version: "v0.9.8";
     in-out property <string> update_channel: "stable";
     in-out property <string> update_feedback: "";
     in-out property <string> update_feedback_type: "";
@@ -408,6 +409,7 @@ export component SystemSwitchesCard inherits Rectangle {
         StorageManagementRow {
             data_dir_info: root.data_dir_info;
             open_user_data_dir => { root.open_user_data_dir(); }
+            open_log_file => { root.open_log_file(); }
             request_migrate_data => { root.request_migrate_data(); }
             request_clear_data => { root.request_clear_data(); }
         }
@@ -493,7 +495,7 @@ export component SystemSwitchesCard inherits Rectangle {
                         Rectangle {
                             height: 22px;
                             border-radius: 3px;
-                            background: root.update_channel == "stable" ? #6366f1 : (t_ch1.has-hover ? AppTheme.surface_card_hover : transparent);
+                            background: root.update_channel == "stable" ? AppTheme.accent_brand : (t_ch1.has-hover ? AppTheme.surface_card_hover : transparent);
                             t_ch1 := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { root.change_update_channel("stable"); }
@@ -505,7 +507,7 @@ export component SystemSwitchesCard inherits Rectangle {
                                     text: "正式版 (Stable)";
                                     font-size: 10.5px;
                                     font-weight: root.update_channel == "stable" ? 700 : 500;
-                                    color: root.update_channel == "stable" ? #ffffff : AppTheme.text_secondary;
+                                    color: root.update_channel == "stable" ? AppTheme.tag_brand_text : AppTheme.text_secondary;
                                     vertical-alignment: center;
                                 }
                             }
@@ -515,7 +517,7 @@ export component SystemSwitchesCard inherits Rectangle {
                         Rectangle {
                             height: 22px;
                             border-radius: 3px;
-                            background: root.update_channel == "beta" ? #6366f1 : (t_ch2.has-hover ? AppTheme.surface_card_hover : transparent);
+                            background: root.update_channel == "beta" ? AppTheme.accent_brand : (t_ch2.has-hover ? AppTheme.surface_card_hover : transparent);
                             t_ch2 := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { root.change_update_channel("beta"); }
@@ -527,7 +529,7 @@ export component SystemSwitchesCard inherits Rectangle {
                                     text: "预览版 (Beta)";
                                     font-size: 10.5px;
                                     font-weight: root.update_channel == "beta" ? 700 : 500;
-                                    color: root.update_channel == "beta" ? #ffffff : AppTheme.text_secondary;
+                                    color: root.update_channel == "beta" ? AppTheme.tag_brand_text : AppTheme.text_secondary;
                                     vertical-alignment: center;
                                 }
                             }

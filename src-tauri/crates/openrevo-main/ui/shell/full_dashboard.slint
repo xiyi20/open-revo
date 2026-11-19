@@ -6,6 +6,7 @@ import { DashboardCustomTuningView } from "../views/tuning/tuning_view.slint";
 import { DashboardGpuView } from "../views/gpu/gpu_view.slint";
 import { DashboardPowerView } from "../views/power/power_view.slint";
 import { DashboardLightingView } from "../views/lighting/lighting_view.slint";
+import { BrfxScriptItem } from "../views/lighting/lighting_types.slint";
 import { DashboardWaterView } from "../views/water/water_view.slint";
 import { WaterCoolerDeviceItem } from "../views/water/cooler_types.slint";
 import { DashboardPluginsView, CustomPluginItem } from "../views/plugins/plugins_view.slint";
@@ -22,8 +23,16 @@ export component FullDashboard inherits Rectangle {
     border-color: AppTheme.border_subtle;
     clip: true;
 
+    if AppTheme.bg_image.width > 0: Image {
+        source: AppTheme.bg_image;
+        width: 100%;
+        height: 100%;
+        image-fit: cover;
+        opacity: AppTheme.bg_image_opacity;
+    }
+
     // Application Meta
-    in-out property <string> app_version: "v0.9.7";
+    in-out property <string> app_version: "v0.9.8";
     in-out property <string> update_channel: "stable";
     in-out property <string> update_feedback: "";
     in-out property <string> update_feedback_type: "";
@@ -44,8 +53,11 @@ export component FullDashboard inherits Rectangle {
     // GPU Boost & Overclocking Preferences
     in-out property <bool> balanced_db_enabled: true;
     in-out property <int> oc_core_mhz: 105;
-    in-out property <int> oc_mem_mhz: 500;
+    in-out property <int> oc_mem_mhz: 0;
     in-out property <string> oc_save_hint: "";
+    in-out property <bool> turbo_submode_supported: false;
+    in-out property <bool> turbo_silent: false;
+    in-out property <bool> gpu_oc_on: false;
 
     callback toggle_balanced_db(bool);
     callback change_oc_core(int);
@@ -143,8 +155,12 @@ export component FullDashboard inherits Rectangle {
     in-out property <int> gpu_usage: 15;
     in-out property <string> gpu_name: "RTX 4090 Laptop GPU";
     in-out property <string> gpu_mode: "dgpu";
+    in-out property <bool> is_tri_mode: true;
+    in-out property <bool> is_safety_locked: false;
+    in-out property <bool> is_intel: true;
+    in-out property <string> igpu_lock_reason: "";
     in-out property <int> brightness: 76;
-    callback gpu_mode_clicked(string);
+    callback gpu_mode_clicked(string, bool);
     callback brightness_changed(int);
     callback set_tuning_enabled(bool);
     callback toggle_tuning_enabled();
@@ -207,6 +223,23 @@ export component FullDashboard inherits Rectangle {
     in-out property <string> kb_color_hex: "#6366F1";
     in-out property <color> kb_color: #6366f1;
 
+    in-out property <[BrfxScriptItem]> custom_scripts: [];
+    in-out property <string> custom_script_id: "kamehameha";
+    in-out property <string> custom_script_name: "龟派气功 vs 终极闪光 (Kamehameha)";
+    in-out property <string> custom_script_file_name: "kamehameha.brfx";
+    in-out property <string> custom_script_author: "OpenRevo Community";
+    in-out property <string> custom_script_desc: "";
+    in-out property <int> custom_speed_x10: 12;
+    in-out property <int> custom_scale_pct: 100;
+    in-out property <bool> custom_reactive: false;
+    in-out property <bool> custom_is_marquee: false;
+    in-out property <string> custom_marquee_text: "I LOVE OPEN-REVO";
+    in-out property <int> custom_default_speed_x10: 12;
+    in-out property <int> custom_default_scale_pct: 100;
+    in-out property <int> custom_default_direction: 0;
+    in-out property <bool> custom_default_reactive: false;
+    in-out property <string> custom_default_color_hex: "#00F0FF";
+
     in-out property <bool> lb_enabled: true;
     in-out property <int> lb_effect: 3;
     in-out property <int> lb_brightness: 3;
@@ -248,6 +281,13 @@ export component FullDashboard inherits Rectangle {
     callback set_kb_brightness(int);
     callback set_kb_speed(int);
     callback set_kb_color(string, color);
+    callback select_custom_script_id(string);
+    callback refresh_custom_scripts();
+    callback view_custom_script_source(string);
+    callback import_custom_script();
+    callback export_custom_script(string);
+    callback update_custom_tuning(int, int, int, bool, string, string);
+    callback reset_custom_tuning();
 
     callback toggle_lb_enabled();
     callback set_lb_effect(int);
@@ -271,6 +311,8 @@ export component FullDashboard inherits Rectangle {
 
     in-out property <int> cpu_rpm: 2746;
     in-out property <int> gpu_rpm: 2635;
+    in-out property <string> telemetry_total_label: "双烤合计:";
+    in-out property <string> telemetry_total_watts: "--";
 
     in-out property <string> vram_text: "1.7 / 16.0 GB";
     in-out property <int> vram_mhz: 810;
@@ -283,6 +325,8 @@ export component FullDashboard inherits Rectangle {
     in-out property <string> power_target_text: "";
     in-out property <bool> is_power_mode_restricted: false;
     callback set_power_mode(int);
+    callback apply_turbo_silent(bool);
+    callback toggle_gpu_oc();
     callback open_custom_tuning();
 
     // Power & Battery Management Props & Callbacks
@@ -310,6 +354,9 @@ export component FullDashboard inherits Rectangle {
 
     // Quick Actions Props & Callbacks
     in-out property <bool> fan_boost: false;
+    in-out property <bool> has_fan_boost: true;
+    in-out property <bool> is_bld_fan_lock: false;
+    in-out property <int> bld_fan_rpm: 5800;
     in-out property <bool> auto_min_hz: true;
     in-out property <int> refresh_rate: 240;
     in-out property <string> monitor_name: "京东方";
@@ -319,6 +366,8 @@ export component FullDashboard inherits Rectangle {
     in-out property <string> primary_monitor_name: "内置主屏";
     in-out property <string> secondary_monitor_name: "外接副屏";
     callback toggle_fan_boost();
+    callback toggle_bld_fan_lock(int);
+    callback change_bld_fan_rpm(int);
     callback toggle_auto_min_hz();
     callback switch_hz(int);
     callback select_monitor(string);
@@ -381,13 +430,23 @@ export component FullDashboard inherits Rectangle {
     in-out property <[string]> preset_names: ["办公静音", "均衡电竞", "狂暴极致"];
     in-out property <int> temp_wall: 95;
     in-out property <bool> temp_wall_enabled: true;
+    in-out property <int> temp_wall_min: 85;
     in-out property <int> temp_wall_max: 95;
+    in-out property <int> max_temp_wall: 100;
+    in-out property <int> min_pl: 15;
+    in-out property <int> pl4_margin: 20;
     in-out property <int> pl1: 75;
     in-out property <int> pl1_max: 230;
+    in-out property <int> min_max_pl1: 90;
+    in-out property <int> max_max_pl1: 255;
     in-out property <int> pl2: 75;
     in-out property <int> pl2_max: 230;
+    in-out property <int> min_max_pl2: 105;
+    in-out property <int> max_max_pl2: 255;
     in-out property <int> pl4: 126;
     in-out property <int> pl4_max: 275;
+    in-out property <int> min_max_pl4: 155;
+    in-out property <int> max_max_pl4: 280;
     in-out property <bool> bios_oc_enabled: true;
     in-out property <string> bios_oc_desc: "同步解锁 CPU 与内存超频菜单";
     in-out property <string> bios_oc_btn_text: "关闭";
@@ -397,10 +456,25 @@ export component FullDashboard inherits Rectangle {
     in-out property <bool> super_perf: true;
     in-out property <int> core_offset: 0;
     in-out property <int> mem_offset: 0;
+    in-out property <int> gpu_offset_step: 5;
+    in-out property <int> gpu_core_offset_max: 250;
+    in-out property <int> gpu_mem_offset_max: 1000;
     in-out property <bool> db_enabled: true;
     in-out property <int> db_watts: 25;
     in-out property <int> base_tgp: 150;
+    in-out property <bool> supports_ctgp: false;
+    in-out property <bool> ctgp_enabled: false;
+    in-out property <int> ctgp_watts: 115;
+    in-out property <int> ctgp_floor_watts: 50;
+    in-out property <int> ctgp_max_watts: 115;
+    in-out property <int> max_db_watts: 25;
+    in-out property <bool> is_mode_locked: false;
 
+    in-out property <bool> fan_custom_curve: true;
+    in-out property <string> fan_boost_mode: "none";
+    in-out property <bool> is_direct_clamp: false;
+    in-out property <bool> single_fan_channel: false;
+    in-out property <int> fan_min_duty: 0;
     in-out property <bool> smooth_transition: true;
     in-out property <string> smooth_time: "300ms";
     in-out property <bool> fan_isolated_output: true;
@@ -438,9 +512,11 @@ export component FullDashboard inherits Rectangle {
     callback tuning_change_mem_offset(int);
     callback tuning_toggle_db();
     callback tuning_change_db_watts(int);
+    callback tuning_change_ctgp_watts(int);
 
     callback tuning_toggle_smooth();
     callback tuning_toggle_isolated();
+    callback tuning_change_smooth_time(string);
     callback tuning_toggle_link();
     callback tuning_select_fan_tab(int);
     callback tuning_adjust_point(int, int);
@@ -477,6 +553,9 @@ export component FullDashboard inherits Rectangle {
     callback minimize_clicked();
     callback close_clicked();
     callback open_sponsor();
+    in-out property <bool> sponsor_link_copied: false;
+    callback open_github();
+    callback copy_sponsor_info();
 
     // Cloud ICC Modal Props & Callbacks
     in-out property <bool> is_cloud_icc_modal_open: false;
@@ -495,7 +574,11 @@ export component FullDashboard inherits Rectangle {
     in-out property <[string]> cloud_icc_hit_profiles: [];
     in-out property <int> cloud_icc_selected_profile_idx: 0;
     in-out property <string> cloud_icc_toast: "";
+    in-out property <bool> miniled_supported: false;
+    in-out property <bool> miniled_enabled: false;
 
+    callback toggle_miniled();
+    callback open_log_file();
     callback open_cloud_icc();
     callback refresh_cloud_icc_identity();
     callback start_cloud_icc_search(string);
@@ -539,7 +622,7 @@ export component FullDashboard inherits Rectangle {
         // 2. Right Main Work Area (Width: 920px)
         Rectangle {
             horizontal-stretch: 1;
-            background: AppTheme.bg_root;
+            background: AppTheme.bg_image.width > 0 ? transparent : ((Math.mod(root.redraw_tick, 2) == 0) ? AppTheme.bg_root : @linear-gradient(180deg, AppTheme.bg_root 0%, AppTheme.bg_root 100%));
             clip: true;
 
             VerticalLayout {
@@ -603,15 +686,25 @@ export component FullDashboard inherits Rectangle {
                 tgp_target: root.tgp_target;
                 power_target_text: root.power_target_text;
                 is_power_mode_restricted: root.is_power_mode_restricted;
+                turbo_submode_supported: root.turbo_submode_supported;
+                turbo_silent: root.turbo_silent;
+                gpu_oc_on: root.gpu_oc_on;
                 set_power_mode(mode) => { root.set_power_mode(mode); }
+                apply_turbo_silent(silent) => { root.apply_turbo_silent(silent); }
+                toggle_gpu_oc => { root.toggle_gpu_oc(); }
                 open_custom_tuning => {
                     root.is_in_tuning_view = true;
                     root.open_custom_tuning();
                 }
 
                 fan_boost: root.fan_boost;
+                has_fan_boost: root.has_fan_boost;
+                is_bld_fan_lock: root.is_bld_fan_lock;
+                bld_fan_rpm <=> root.bld_fan_rpm;
                 auto_min_hz: root.auto_min_hz;
                 toggle_fan_boost => { root.toggle_fan_boost(); }
+                toggle_bld_fan_lock(rpm) => { root.toggle_bld_fan_lock(rpm); }
+                change_bld_fan_rpm(rpm) => { root.change_bld_fan_rpm(rpm); }
                 toggle_auto_min_hz => { root.toggle_auto_min_hz(); }
                 osd_config: root.osd_config;
                 change_osd_theme(t) => { root.change_osd_theme(t); }
@@ -656,6 +749,8 @@ export component FullDashboard inherits Rectangle {
                 gpu_temp: root.gpu_temp;
                 gpu_rpm: root.gpu_rpm;
                 gpu_watts: root.gpu_watts_text;
+                telemetry_total_label: root.telemetry_total_label;
+                telemetry_total_watts: root.telemetry_total_watts;
                 gpu_name: root.gpu_name;
 
                 // Profiles & Presets
@@ -667,13 +762,23 @@ export component FullDashboard inherits Rectangle {
                 // CPU
                 temp_wall <=> root.temp_wall;
                 temp_wall_enabled <=> root.temp_wall_enabled;
+                temp_wall_min <=> root.temp_wall_min;
                 temp_wall_max <=> root.temp_wall_max;
+                max_temp_wall <=> root.max_temp_wall;
+                min_pl <=> root.min_pl;
+                pl4_margin <=> root.pl4_margin;
                 pl1 <=> root.pl1;
                 pl1_max <=> root.pl1_max;
+                min_max_pl1 <=> root.min_max_pl1;
+                max_max_pl1 <=> root.max_max_pl1;
                 pl2 <=> root.pl2;
                 pl2_max <=> root.pl2_max;
+                min_max_pl2 <=> root.min_max_pl2;
+                max_max_pl2 <=> root.max_max_pl2;
                 pl4 <=> root.pl4;
                 pl4_max <=> root.pl4_max;
+                min_max_pl4 <=> root.min_max_pl4;
+                max_max_pl4 <=> root.max_max_pl4;
                 bios_oc_enabled <=> root.bios_oc_enabled;
                 bios_oc_desc <=> root.bios_oc_desc;
                 bios_oc_btn_text <=> root.bios_oc_btn_text;
@@ -684,11 +789,26 @@ export component FullDashboard inherits Rectangle {
                 super_perf <=> root.super_perf;
                 core_offset <=> root.core_offset;
                 mem_offset <=> root.mem_offset;
+                gpu_offset_step <=> root.gpu_offset_step;
+                gpu_core_offset_max <=> root.gpu_core_offset_max;
+                gpu_mem_offset_max <=> root.gpu_mem_offset_max;
                 db_enabled <=> root.db_enabled;
                 db_watts <=> root.db_watts;
                 base_tgp <=> root.base_tgp;
+                supports_ctgp <=> root.supports_ctgp;
+                ctgp_enabled <=> root.ctgp_enabled;
+                ctgp_watts <=> root.ctgp_watts;
+                ctgp_floor_watts <=> root.ctgp_floor_watts;
+                ctgp_max_watts <=> root.ctgp_max_watts;
+                max_db_watts <=> root.max_db_watts;
+                is_mode_locked <=> root.is_mode_locked;
 
                 // Fan
+                fan_custom_curve <=> root.fan_custom_curve;
+                single_fan_channel <=> root.single_fan_channel;
+                fan_boost_mode <=> root.fan_boost_mode;
+                is_direct_clamp <=> root.is_direct_clamp;
+                fan_min_duty <=> root.fan_min_duty;
                 smooth_transition <=> root.smooth_transition;
                 smooth_time <=> root.smooth_time;
                 fan_isolated_output <=> root.fan_isolated_output;
@@ -760,11 +880,18 @@ export component FullDashboard inherits Rectangle {
                 change_db_watts(w) => {
                     root.tuning_change_db_watts(w);
                 }
+                change_ctgp_watts(w) => {
+                    root.tuning_change_ctgp_watts(w);
+                }
 
                 // Fan
                 toggle_smooth => {
                     root.smooth_transition = !root.smooth_transition;
                     root.tuning_toggle_smooth();
+                }
+                change_smooth_time(st) => {
+                    root.smooth_time = st;
+                    root.tuning_change_smooth_time(st);
                 }
                 toggle_isolated => {
                     root.fan_isolated_output = !root.fan_isolated_output;
@@ -802,6 +929,10 @@ export component FullDashboard inherits Rectangle {
             if root.active_tab == 1 && root.active_plugin_id == "": DashboardGpuView {
                 vertical-stretch: 1;
                 gpu_mode: root.gpu_mode;
+                is_tri_mode: root.is_tri_mode;
+                is_safety_locked: root.is_safety_locked;
+                is_intel: root.is_intel;
+                igpu_lock_reason: root.igpu_lock_reason;
                 gpu_name: root.gpu_name;
                 cpu_name: root.cpu_name;
                 gpu_temp: root.gpu_temp;
@@ -838,7 +969,7 @@ export component FullDashboard inherits Rectangle {
 
                 set_gpu_mode(mode, restart) => {
                     root.gpu_mode = mode;
-                    root.gpu_mode_clicked(mode);
+                    root.gpu_mode_clicked(mode, restart);
                 }
                 change_brightness(b) => {
                     root.brightness = b;
@@ -879,6 +1010,9 @@ export component FullDashboard inherits Rectangle {
                 cloud_icc_hit_profiles: root.cloud_icc_hit_profiles;
                 cloud_icc_selected_profile_idx <=> root.cloud_icc_selected_profile_idx;
                 cloud_icc_toast: root.cloud_icc_toast;
+                miniled_supported: root.miniled_supported;
+                miniled_enabled: root.miniled_enabled;
+                toggle_miniled => { root.toggle_miniled(); }
 
                 open_cloud_icc => { root.open_cloud_icc(); }
                 refresh_cloud_icc_identity => { root.refresh_cloud_icc_identity(); }
@@ -890,6 +1024,7 @@ export component FullDashboard inherits Rectangle {
                 oc_core_mhz <=> root.oc_core_mhz;
                 oc_mem_mhz <=> root.oc_mem_mhz;
                 oc_save_hint: root.oc_save_hint;
+                turbo_submode_supported: root.turbo_submode_supported;
 
                 toggle_balanced_db(en) => { root.toggle_balanced_db(en); }
                 change_oc_core(val) => { root.change_oc_core(val); }
@@ -955,6 +1090,22 @@ export component FullDashboard inherits Rectangle {
                 kb_speed <=> root.kb_speed;
                 kb_color_hex <=> root.kb_color_hex;
                 kb_color <=> root.kb_color;
+                custom_scripts: root.custom_scripts;
+                custom_script_id <=> root.custom_script_id;
+                custom_script_name <=> root.custom_script_name;
+                custom_script_file_name <=> root.custom_script_file_name;
+                custom_script_author <=> root.custom_script_author;
+                custom_script_desc <=> root.custom_script_desc;
+                custom_speed_x10 <=> root.custom_speed_x10;
+                custom_scale_pct <=> root.custom_scale_pct;
+                custom_reactive <=> root.custom_reactive;
+                custom_is_marquee <=> root.custom_is_marquee;
+                custom_marquee_text <=> root.custom_marquee_text;
+                custom_default_speed_x10: root.custom_default_speed_x10;
+                custom_default_scale_pct: root.custom_default_scale_pct;
+                custom_default_direction: root.custom_default_direction;
+                custom_default_reactive: root.custom_default_reactive;
+                custom_default_color_hex: root.custom_default_color_hex;
 
                 lb_enabled <=> root.lb_enabled;
                 lb_effect <=> root.lb_effect;
@@ -996,6 +1147,13 @@ export component FullDashboard inherits Rectangle {
                 set_kb_brightness(b) => { root.set_kb_brightness(b); }
                 set_kb_speed(s) => { root.set_kb_speed(s); }
                 set_kb_color(hex, c) => { root.set_kb_color(hex, c); }
+                select_custom_script_id(id) => { root.select_custom_script_id(id); }
+                refresh_custom_scripts() => { root.refresh_custom_scripts(); }
+                view_custom_script_source(fn) => { root.view_custom_script_source(fn); }
+                import_custom_script() => { root.import_custom_script(); }
+                export_custom_script(id) => { root.export_custom_script(id); }
+                update_custom_tuning(sp, sc, dir, rx, col, txt) => { root.update_custom_tuning(sp, sc, dir, rx, col, txt); }
+                reset_custom_tuning() => { root.reset_custom_tuning(); }
 
                 toggle_lb_enabled => { root.toggle_lb_enabled(); }
                 set_lb_effect(eff) => { root.set_lb_effect(eff); }
@@ -1127,6 +1285,7 @@ export component FullDashboard inherits Rectangle {
                 show_migrate_modal <=> root.show_migrate_modal;
                 migrating_data: root.migrating_data;
                 open_user_data_dir => { root.open_user_data_dir(); }
+                open_log_file => { root.open_log_file(); }
                 confirm_clear_user_data => { root.confirm_clear_user_data(); }
                 confirm_migrate_user_data(path) => { root.confirm_migrate_user_data(path); }
 
@@ -1154,6 +1313,9 @@ export component FullDashboard inherits Rectangle {
             // Tab 7: 支持作者
             if root.active_tab == 7 && root.active_plugin_id == "": DashboardSponsorView {
                 vertical-stretch: 1;
+                link_copied <=> root.sponsor_link_copied;
+                open_github => { root.open_github(); }
+                copy_sponsor_info => { root.copy_sponsor_info(); }
             }
 
             // Custom Active Plugin Workspace View

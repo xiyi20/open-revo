@@ -46,6 +46,7 @@ pub fn ensure_slint_main_process(app: Option<&AppHandle>) {
         crate::log_info!("SLINT_MAIN", "Spawning native Slint Main Window companion: {:?}", exe_path);
         let mut cmd = Command::new(exe_path);
         cmd.arg("--slint-main");
+        cmd.arg(format!("--host-pid={}", std::process::id()));
         let should_expand = match cfg.wake_window_mode.as_str() {
             "full" => true,
             "mini" => false,
@@ -71,6 +72,13 @@ pub fn ensure_slint_main_process(app: Option<&AppHandle>) {
                         _ => cfg.last_window_expanded,
                     };
                     let (init_pl1, init_tgp, init_power_text) = sync::get_current_power_targets(cfg.power_mode);
+                    let gpu_caps = crate::driver::uefi_nvram::probe_gpu_capabilities();
+                    let is_tri_mode = if gpu_caps.is_safety_locked {
+                        gpu_caps.user_unlocked
+                    } else {
+                        gpu_caps.supports_igpu_only
+                    };
+                    let is_intel = gpu_caps.platform != "amd";
                     let line = format!("{}\n", serde_json::json!({
                         "action": "sync_state",
                         "app_version": format!("v{}", env!("CARGO_PKG_VERSION")),
@@ -79,9 +87,13 @@ pub fn ensure_slint_main_process(app: Option<&AppHandle>) {
                         "tgp_target": init_tgp,
                         "power_target_text": init_power_text,
                         "gpu_mode": cfg.gpu_mode,
+                        "is_tri_mode": is_tri_mode,
+                        "is_safety_locked": gpu_caps.is_safety_locked,
+                        "is_intel": is_intel,
+                        "igpu_lock_reason": gpu_caps.reason_igpu_unsupported.unwrap_or_default(),
                         "refresh_rate": cfg.refresh_rate,
                         "auto_min_hz": cfg.auto_min_refresh_on_battery,
-                        "brightness": 76,
+                        "brightness": crate::system::display::get_brightness().unwrap_or(76),
                         "battery_limit": cfg.battery_limit,
                         "battery_percent": live_percent,
                         "is_ac_online": live_ac,
@@ -118,6 +130,9 @@ pub fn ensure_slint_main_process(app: Option<&AppHandle>) {
                         "is_expanded": should_expand,
                         "theme_mode": cfg.theme_mode,
                         "mini_auto_hide": crate::commands::window_cmd::get_mini_auto_hide(),
+                        "host_pid": std::process::id(),
+                        "oem_installed": crate::system::process::is_oem_installed(),
+                        "oem_running": crate::system::takeover::is_oem_running(),
                         "use_classic_webview": cfg.use_classic_webview,
                         "update_channel": cfg.update_channel,
                         "full_window_x": cfg.full_window_x,
@@ -189,11 +204,7 @@ where
     F: FnOnce(&mut crate::system::config::CustomProfileConfig),
 {
     let mut cfg = crate::system::config::load_config();
-    let active_id = if !cfg.active_profile_id.is_empty() {
-        cfg.active_profile_id.clone()
-    } else {
-        "preset_balance".to_string()
-    };
+    let active_id = sync::active_profile_id_or_default(&cfg);
     f(&mut cfg.custom_profile);
 
     // 同步到当前的预设文件
@@ -225,6 +236,7 @@ pub fn send_slint_ipc_message(payload: serde_json::Value) {
 }
 
 pub fn show_slint_window() {
+    crate::system::telemetry::set_main_window_visible(true);
     let app_opt = SLINT_APP_HANDLE.lock().ok().and_then(|g| g.clone());
     ensure_slint_main_process(app_opt.as_ref());
     let cfg = crate::system::config::load_config();

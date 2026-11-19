@@ -1,4 +1,121 @@
-use crate::{MainWindow, UpdateResultData};
+use crate::{AppTheme, MainWindow, UpdateResultData};
+use slint::ComponentHandle;
+
+fn parse_hex_color(hex: &str) -> Option<slint::Color> {
+    let s = hex.trim().strip_prefix('#')?;
+    if s.len() == 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        Some(slint::Color::from_rgb_u8(r, g, b))
+    } else if s.len() == 8 {
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        let a = u8::from_str_radix(&s[6..8], 16).ok()?;
+        Some(slint::Color::from_argb_u8(a, r, g, b))
+    } else {
+        None
+    }
+}
+
+fn apply_theme_tokens(ui: &MainWindow, tokens: &serde_json::Value) {
+    let theme = ui.global::<AppTheme>();
+    macro_rules! set_color {
+        ($key:expr, $setter:ident) => {
+            if let Some(c) = tokens.get($key).and_then(|v| v.as_str()).and_then(parse_hex_color) {
+                theme.$setter(c);
+            }
+        };
+    }
+
+    set_color!("bg_root", set_bg_root);
+    set_color!("surface_base", set_surface_base);
+    set_color!("surface_card", set_surface_card);
+    set_color!("surface_card_hover", set_surface_card_hover);
+    set_color!("surface_pill", set_surface_pill);
+    set_color!("surface_elevated", set_surface_elevated);
+    set_color!("surface_sunken", set_surface_sunken);
+    set_color!("border_subtle", set_border_subtle);
+    set_color!("border_medium", set_border_medium);
+    set_color!("border_highlight", set_border_highlight);
+    set_color!("text_primary", set_text_primary);
+    set_color!("text_secondary", set_text_secondary);
+    set_color!("text_muted", set_text_muted);
+    set_color!("accent_brand", set_accent_brand);
+    set_color!("mode_office", set_mode_office);
+    set_color!("mode_balance", set_mode_balance);
+    set_color!("mode_beast", set_mode_beast);
+    set_color!("accent_fan", set_accent_fan);
+    set_color!("accent_gold", set_accent_gold);
+    set_color!("accent_active", set_accent_active);
+    set_color!("accent_active_bg", set_accent_active_bg);
+    set_color!("accent_active_border", set_accent_active_border);
+    set_color!("accent_heart", set_accent_heart);
+    set_color!("accent_heart_bg", set_accent_heart_bg);
+    set_color!("accent_heart_border", set_accent_heart_border);
+    set_color!("tag_brand_text", set_tag_brand_text);
+
+    if let Some(ff) = tokens.get("font_family").and_then(|v| v.as_str()) {
+        theme.set_font_family(ff.into());
+    }
+    if let Some(r) = tokens.get("radius_xs").and_then(|v| v.as_f64()) {
+        theme.set_radius_xs(r as f32);
+    }
+    if let Some(r) = tokens.get("radius_sm").and_then(|v| v.as_f64()) {
+        theme.set_radius_sm(r as f32);
+    }
+    if let Some(r) = tokens.get("radius_md").and_then(|v| v.as_f64()) {
+        theme.set_radius_md(r as f32);
+    }
+    if let Some(r) = tokens.get("radius_lg").and_then(|v| v.as_f64()) {
+        theme.set_radius_lg(r as f32);
+    }
+    if let Some(op) = tokens.get("bg_image_opacity").and_then(|v| v.as_f64()) {
+        theme.set_bg_image_opacity(op as f32);
+    }
+    if let Some(op) = tokens.get("drawer_bg_image_opacity").and_then(|v| v.as_f64()) {
+        theme.set_drawer_bg_image_opacity(op as f32);
+    } else if let Some(op) = tokens.get("bg_image_opacity").and_then(|v| v.as_f64()) {
+        theme.set_drawer_bg_image_opacity(op as f32);
+    }
+
+    let mut main_loaded_img: Option<slint::Image> = None;
+    if let Some(path_str) = tokens.get("bg_image_path").and_then(|v| v.as_str()) {
+        if path_str.is_empty() {
+            theme.set_bg_image(slint::Image::default());
+        } else if let Ok(img) = slint::Image::load_from_path(std::path::Path::new(path_str)) {
+            theme.set_bg_image(img.clone());
+            main_loaded_img = Some(img);
+        } else {
+            theme.set_bg_image(slint::Image::default());
+        }
+    }
+
+    if let Some(d_path_str) = tokens.get("drawer_bg_image_path").and_then(|v| v.as_str()) {
+        let is_same_as_main = tokens.get("bg_image_path").and_then(|v| v.as_str()) == Some(d_path_str);
+        if d_path_str.is_empty() {
+            if let Some(ref m_img) = main_loaded_img {
+                theme.set_drawer_bg_image(m_img.clone());
+            } else {
+                theme.set_drawer_bg_image(slint::Image::default());
+            }
+        } else if is_same_as_main && main_loaded_img.is_some() {
+            // Same image path: reuse the already decoded main image directly
+            theme.set_drawer_bg_image(main_loaded_img.as_ref().unwrap().clone());
+        } else if let Ok(img) = slint::Image::load_from_path(std::path::Path::new(d_path_str)) {
+            theme.set_drawer_bg_image(img);
+        } else if let Some(ref m_img) = main_loaded_img {
+            theme.set_drawer_bg_image(m_img.clone());
+        } else {
+            theme.set_drawer_bg_image(slint::Image::default());
+        }
+    } else if let Some(ref m_img) = main_loaded_img {
+        theme.set_drawer_bg_image(m_img.clone());
+    } else {
+        theme.set_drawer_bg_image(slint::Image::default());
+    }
+}
 
 pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
     match action {
@@ -17,6 +134,18 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
             }
             if let Some(gm) = val.get("gpu_mode").and_then(|v| v.as_str()) {
                 ui.set_gpu_mode(gm.into());
+            }
+            if let Some(tri) = val.get("is_tri_mode").and_then(|v| v.as_bool()) {
+                ui.set_is_tri_mode(tri);
+            }
+            if let Some(locked) = val.get("is_safety_locked").and_then(|v| v.as_bool()) {
+                ui.set_is_safety_locked(locked);
+            }
+            if let Some(intel) = val.get("is_intel").and_then(|v| v.as_bool()) {
+                ui.set_is_intel(intel);
+            }
+            if let Some(reason) = val.get("igpu_lock_reason").and_then(|v| v.as_str()) {
+                ui.set_igpu_lock_reason(reason.into());
             }
             if let Some(hz) = val.get("refresh_rate").and_then(|v| v.as_i64()) {
                 ui.set_refresh_rate(hz as i32);
@@ -45,22 +174,25 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
             if let Some(fb) = val.get("fan_boost").and_then(|v| v.as_bool()) {
                 ui.set_fan_boost(fb);
             }
+            if let Some(bld_lock) = val.get("is_bld_fan_lock").and_then(|v| v.as_bool()) {
+                ui.set_is_bld_fan_lock(bld_lock);
+            }
+            if let Some(bld_rpm) = val.get("bld_fan_rpm").and_then(|v| v.as_i64()) {
+                ui.set_bld_fan_rpm(bld_rpm as i32);
+            }
+            if let Some(hfb) = val.get("has_fan_boost").and_then(|v| v.as_bool()) {
+                ui.set_has_fan_boost(hfb);
+            }
+            if let Some(hwc) = val.get("has_water_cooler").and_then(|v| v.as_bool()) {
+                ui.set_has_water_cooler(hwc);
+            }
             if let Some(bp) = val.get("battery_percent").and_then(|v| v.as_i64()) {
                 ui.set_battery_percent(bp as i32);
             }
             if let Some(mon) = val.get("monitor_name").and_then(|v| v.as_str()) {
                 ui.set_monitor_name(mon.into());
             }
-            if let Some(r1_arr) = val.get("rates_row1").and_then(|v| v.as_array()) {
-                let r1: Vec<i32> = r1_arr.iter().filter_map(|r| r.as_i64().map(|v| v as i32)).collect();
-                if !r1.is_empty() {
-                    ui.set_rates_row1(slint::ModelRc::new(slint::VecModel::from(r1)));
-                }
-            }
-            if let Some(r2_arr) = val.get("rates_row2").and_then(|v| v.as_array()) {
-                let r2: Vec<i32> = r2_arr.iter().filter_map(|r| r.as_i64().map(|v| v as i32)).collect();
-                ui.set_rates_row2(slint::ModelRc::new(slint::VecModel::from(r2)));
-            }
+            super::update_refresh_rates(val, ui);
             if let Some(h) = val.get("has_secondary_monitor").and_then(|v| v.as_bool()) {
                 ui.set_has_secondary_monitor(h);
             }
@@ -84,6 +216,12 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
             }
             if let Some(as_en) = val.get("autostart").and_then(|v| v.as_bool()) {
                 ui.set_autostart(as_en);
+            }
+            if let Some(oi) = val.get("oem_installed").and_then(|v| v.as_bool()) {
+                ui.set_oem_installed(oi);
+            }
+            if let Some(orun) = val.get("oem_running").and_then(|v| v.as_bool()) {
+                ui.set_oem_running(orun);
             }
             if let Some(tl) = val.get("touchpad_locked").and_then(|v| v.as_bool()) {
                 ui.set_touchpad_locked(tl);
@@ -186,6 +324,9 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
             if let Some(tm) = val.get("theme_mode").and_then(|v| v.as_i64()) {
                 ui.set_theme_mode(tm as i32);
             }
+            if let Some(tokens) = val.get("theme_tokens") {
+                apply_theme_tokens(ui, tokens);
+            }
             if let Some(exp) = val.get("is_expanded").and_then(|v| v.as_bool()) {
                 ui.set_is_expanded(exp);
                 if let Some(h) = *crate::window::HWND_HOLDER.lock().unwrap() {
@@ -227,6 +368,22 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
                 if let Some(m) = dd_obj.get("mode").and_then(|v| v.as_str()) { info.mode = m.into(); }
                 ui.set_data_dir_info(info);
             }
+            if let Some(hpid) = val.get("host_pid").and_then(|v| v.as_u64()) {
+                crate::window::set_host_pid(hpid as u32);
+            }
+            true
+        }
+        "sync_theme" => {
+            if let Some(tm) = val.get("theme_mode").and_then(|v| v.as_i64()) {
+                ui.set_theme_mode(tm as i32);
+            }
+            if let Some(tokens) = val.get("tokens") {
+                apply_theme_tokens(ui, tokens);
+            }
+            true
+        }
+        "tray_click_guard" => {
+            crate::window::mark_window_woken();
             true
         }
         "show" => {
@@ -249,15 +406,18 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
                 } else {
                     crate::window::align_mini_drawer_to_tray(hwnd, 395, 632);
                 }
+                crate::window::mark_window_woken();
                 unsafe {
                     use windows::Win32::UI::WindowsAndMessaging::{
-                        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+                        BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
                     };
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = BringWindowToTop(hwnd);
                     let _ = SetForegroundWindow(hwnd);
                     crate::window::trigger_full_redraw(hwnd);
                 }
+                crate::ipc::send_action_to_host("slint_window_shown", serde_json::json!({}));
             }
             true
         }
@@ -298,10 +458,12 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
                         } else {
                             crate::window::align_mini_drawer_to_tray(hwnd, 395, 632);
                         }
+                        crate::window::mark_window_woken();
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = ShowWindow(hwnd, SW_SHOW);
                         let _ = SetForegroundWindow(hwnd);
                         crate::window::trigger_full_redraw(hwnd);
+                        crate::ipc::send_action_to_host("slint_window_shown", serde_json::json!({}));
                     }
                 }
             }

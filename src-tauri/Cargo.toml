@@ -1,6 +1,6 @@
 [package]
 name = "open-revo"
-version = "0.9.7"
+version = "0.9.8"
 description = "Lightweight Custom Control Center for Mechrevo Laptops"
 license = "GPL-3.0-or-later"
 edition = "2021"
@@ -82,8 +82,9 @@ path = "src/main.rs"
 
 [profile.release]
 opt-level = "z"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
+incremental = true
 panic = "abort"
 strip = true
 

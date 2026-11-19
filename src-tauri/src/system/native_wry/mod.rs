@@ -48,6 +48,13 @@ pub enum NativeWryMessage {
         rect: (i32, i32, i32, i32),
     },
     HideEmbedded,
+    SetClickThrough {
+        plugin_id: String,
+        enable: bool,
+    },
+    CtrlModifier {
+        down: bool,
+    },
     EvalJs {
         target: ViewTarget,
         script: String,
@@ -56,6 +63,75 @@ pub enum NativeWryMessage {
 }
 
 pub struct HwndWrapper(pub isize);
+
+#[cfg(target_os = "windows")]
+pub mod click_through {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetWindowLongW, SetWindowLongW, IsWindow, GWL_EXSTYLE, WS_EX_TRANSPARENT,
+    };
+
+    unsafe extern "system" fn enum_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+        let enable = lparam.0 != 0;
+        let ex = GetWindowLongW(child, GWL_EXSTYLE) as u32;
+        let new_ex = if enable {
+            ex | WS_EX_TRANSPARENT.0
+        } else {
+            ex & !WS_EX_TRANSPARENT.0
+        };
+        if new_ex != ex {
+            let _ = SetWindowLongW(child, GWL_EXSTYLE, new_ex as i32);
+        }
+        BOOL(1)
+    }
+
+    /// Recursively apply or remove WS_EX_TRANSPARENT across the top-level window
+    /// AND all its nested child windows (including Chromium's Chrome_WidgetWin_0
+    /// and Chrome_RenderWidgetHostHWND render surface).
+    pub unsafe fn set_window_tree_click_through(top_hwnd: HWND, enable: bool) {
+        if !IsWindow(top_hwnd).as_bool() {
+            return;
+        }
+        let ex = GetWindowLongW(top_hwnd, GWL_EXSTYLE) as u32;
+        let new_ex = if enable {
+            ex | WS_EX_TRANSPARENT.0
+        } else {
+            ex & !WS_EX_TRANSPARENT.0
+        };
+        if new_ex != ex {
+            let _ = SetWindowLongW(top_hwnd, GWL_EXSTYLE, new_ex as i32);
+        }
+        let _ = EnumChildWindows(
+            top_hwnd,
+            Some(enum_child_proc),
+            LPARAM(if enable { 1 } else { 0 }),
+        );
+    }
+
+    /// Launch background watchdog passes to ensure asynchronously created
+    /// child windows (e.g. WebView2 render surface) also get WS_EX_TRANSPARENT applied.
+    pub fn spawn_watchdog_passes(raw_hwnd: isize, enable: bool) {
+        if !enable || raw_hwnd == 0 {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("click-through-watchdog".into())
+            .spawn(move || {
+                for delay in [30, 80, 180, 350, 700, 1500] {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    unsafe {
+                        let hwnd = HWND(raw_hwnd as *mut _);
+                        if IsWindow(hwnd).as_bool() {
+                            set_window_tree_click_through(hwnd, true);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+}
 
 impl raw_window_handle::HasWindowHandle for HwndWrapper {
     fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
@@ -197,7 +273,11 @@ pub fn get_bridge_script(plugin_id: &str) -> String {
         hide: function() { return callRpc("close_custom_widget", { pluginId: pluginId }); },
         show: function() {},
         setSize: function(sz) { return callRpc("set_window_size", { pluginId: pluginId, width: sz.width, height: sz.height }); },
-        setFocus: function() {}
+        setFocus: function() {},
+        setIgnoreCursorEvents: function(ignore) { return callRpc("set_click_through", { enable: ignore }); },
+        setClickThrough: function(enable) { return callRpc("set_click_through", { enable: enable }); },
+        getClickThrough: function() { return callRpc("get_click_through", {}); },
+        toggleClickThrough: function() { return callRpc("toggle_click_through", {}); }
       };
     },
     getCurrentWindow: function() {
@@ -227,6 +307,9 @@ pub fn get_bridge_script(plugin_id: &str) -> String {
   };
 
   window.__OPENREVO_BRIDGE__ = bridge;
+  window.setClickThrough = function(enable) { return callRpc("set_click_through", { enable: enable }); };
+  window.getClickThrough = function() { return callRpc("get_click_through", {}); };
+  window.toggleClickThrough = function() { return callRpc("toggle_click_through", {}); };
   window.__TAURI__ = {
     core: {
       invoke: callRpc
@@ -412,6 +495,53 @@ fn handle_ipc_payload(
                 });
                 return;
             }
+            if env.cmd == "set_click_through" {
+                let enable = env.args.get("enable").and_then(|v| v.as_bool()).unwrap_or(false);
+                let _ = proxy.send_event(NativeWryMessage::SetClickThrough {
+                    plugin_id: plugin_id.to_string(),
+                    enable,
+                });
+                let pid = plugin_id.to_string();
+                tauri::async_runtime::spawn(async move {
+                    let mut cfg = crate::system::config::load_config();
+                    cfg.widget_click_through.insert(pid, enable);
+                    let _ = crate::system::config::save_config(&cfg);
+                });
+                if let Some(req_id) = env.req_id {
+                    let script = format!("window.__NATIVE_WRY_RESOLVE__('{}', true, {}, null);", req_id, enable);
+                    let _ = proxy.send_event(NativeWryMessage::EvalJs { target, script });
+                }
+                return;
+            }
+            if env.cmd == "get_click_through" {
+                let pid = plugin_id.to_string();
+                let cfg = crate::system::config::load_config();
+                let current = cfg.widget_click_through.get(&pid).copied().unwrap_or(false);
+                if let Some(req_id) = env.req_id {
+                    let script = format!("window.__NATIVE_WRY_RESOLVE__('{}', true, {}, null);", req_id, current);
+                    let _ = proxy.send_event(NativeWryMessage::EvalJs { target, script });
+                }
+                return;
+            }
+            if env.cmd == "toggle_click_through" {
+                let pid = plugin_id.to_string();
+                let cfg = crate::system::config::load_config();
+                let next = !cfg.widget_click_through.get(&pid).copied().unwrap_or(false);
+                let _ = proxy.send_event(NativeWryMessage::SetClickThrough {
+                    plugin_id: pid.clone(),
+                    enable: next,
+                });
+                tauri::async_runtime::spawn(async move {
+                    let mut cfg = crate::system::config::load_config();
+                    cfg.widget_click_through.insert(pid, next);
+                    let _ = crate::system::config::save_config(&cfg);
+                });
+                if let Some(req_id) = env.req_id {
+                    let script = format!("window.__NATIVE_WRY_RESOLVE__('{}', true, {}, null);", req_id, next);
+                    let _ = proxy.send_event(NativeWryMessage::EvalJs { target, script });
+                }
+                return;
+            }
 
             let pid = plugin_id.to_string();
             let req_id = env.req_id.unwrap_or_default();
@@ -462,6 +592,7 @@ fn run_native_wry_event_loop(tx: std::sync::mpsc::Sender<EventLoopProxy<NativeWr
     let mut web_context = WebContext::new(Some(data_dir));
 
     let mut popouts: HashMap<String, (Window, WebView)> = HashMap::new();
+    let mut popout_click_through: HashMap<String, bool> = HashMap::new();
     let mut embedded: Option<(String, WebView, isize)> = None;
 
     event_loop.run(move |event, target, control_flow| {
@@ -478,6 +609,7 @@ fn run_native_wry_event_loop(tx: std::sync::mpsc::Sender<EventLoopProxy<NativeWr
                     if win.id() == window_id {
                         crate::log_info!("NATIVE_WRY", "Destroying popout window for plugin '{}'", pid);
                         get_running_popouts_set().write().remove(pid);
+                        popout_click_through.remove(pid);
                         crate::system::telemetry::unregister_consumer(pid);
                         let mut cfg = crate::system::config::load_config();
                         cfg.custom_plugin_toggles.insert(pid.clone(), false);
@@ -577,10 +709,11 @@ fn run_native_wry_event_loop(tx: std::sync::mpsc::Sender<EventLoopProxy<NativeWr
                     }
 
                     match spawn_popout_window(target, &proxy, &plugin_id, &mut web_context) {
-                        Ok((win, view)) => {
+                        Ok((win, view, is_locked)) => {
                             get_running_popouts_set().write().insert(plugin_id.clone());
+                            popout_click_through.insert(plugin_id.clone(), is_locked);
                             popouts.insert(plugin_id.clone(), (win, view));
-                            crate::log_info!("NATIVE_WRY", "Popout window opened successfully for '{}'", plugin_id);
+                            crate::log_info!("NATIVE_WRY", "Popout window opened successfully for '{}' (locked={})", plugin_id, is_locked);
                         }
                         Err(e) => {
                             crate::log_error!("NATIVE_WRY", "Failed to open popout window for '{}': {:?}", plugin_id, e);
@@ -590,11 +723,53 @@ fn run_native_wry_event_loop(tx: std::sync::mpsc::Sender<EventLoopProxy<NativeWr
 
                 NativeWryMessage::ClosePopout { plugin_id } => {
                     get_running_popouts_set().write().remove(&plugin_id);
+                    popout_click_through.remove(&plugin_id);
                     crate::system::telemetry::unregister_consumer(&plugin_id);
                     if let Some((win, _)) = popouts.remove(&plugin_id) {
                         win.set_visible(false);
                         drop(win);
                         crate::log_info!("NATIVE_WRY", "Popout '{}' closed and destroyed.", plugin_id);
+                    }
+                }
+
+                NativeWryMessage::SetClickThrough { plugin_id, enable } => {
+                    popout_click_through.insert(plugin_id.clone(), enable);
+                    if let Some((win, view)) = popouts.get(&plugin_id) {
+                        #[cfg(target_os = "windows")]
+                        unsafe {
+                            use tao::platform::windows::WindowExtWindows;
+                            use windows::Win32::Foundation::HWND;
+                            let hwnd = HWND(win.hwnd() as *mut _);
+                            click_through::set_window_tree_click_through(hwnd, enable);
+                            if enable {
+                                click_through::spawn_watchdog_passes(win.hwnd() as isize, true);
+                            }
+                        }
+                        let script = format!(
+                            "window.dispatchEvent(new CustomEvent('openrevo-click-through', {{ detail: {{ enabled: {} }} }}));",
+                            enable
+                        );
+                        let _ = view.evaluate_script(&script);
+                    }
+                }
+
+                NativeWryMessage::CtrlModifier { down } => {
+                    for (pid, (win, view)) in popouts.iter() {
+                        if popout_click_through.get(pid).copied().unwrap_or(false) {
+                            #[cfg(target_os = "windows")]
+                            unsafe {
+                                use tao::platform::windows::WindowExtWindows;
+                                use windows::Win32::Foundation::HWND;
+                                let hwnd = HWND(win.hwnd() as *mut _);
+                                let target_enable = !down;
+                                click_through::set_window_tree_click_through(hwnd, target_enable);
+                            }
+                            let script = format!(
+                                "window.dispatchEvent(new CustomEvent('openrevo-ctrl-modifier', {{ detail: {{ down: {} }} }}));",
+                                down
+                            );
+                            let _ = view.evaluate_script(&script);
+                        }
                     }
                 }
 
@@ -636,8 +811,9 @@ fn run_native_wry_event_loop(tx: std::sync::mpsc::Sender<EventLoopProxy<NativeWr
                             // 2. Automatically fallback to independent popout window so the plugin can still run
                             crate::log_info!("NATIVE_WRY", "Falling back to standalone popout window for '{}'...", plugin_id);
                             match spawn_popout_window(target, &proxy, &plugin_id, &mut web_context) {
-                                Ok((win, view)) => {
+                                Ok((win, view, is_locked)) => {
                                     get_running_popouts_set().write().insert(plugin_id.clone());
+                                    popout_click_through.insert(plugin_id.clone(), is_locked);
                                     popouts.insert(plugin_id.clone(), (win, view));
                                     crate::log_info!("NATIVE_WRY", "Fallback popout window opened successfully for '{}'", plugin_id);
                                 }
@@ -715,7 +891,7 @@ fn spawn_popout_window(
     proxy: &EventLoopProxy<NativeWryMessage>,
     plugin_id: &str,
     web_context: &mut WebContext,
-) -> Result<(Window, WebView), String> {
+) -> Result<(Window, WebView, bool), String> {
     let p_dir = crate::commands::system_cmd::find_plugin_dir(plugin_id);
     let manifest_path = p_dir.join("manifest.json");
     let entry_file = if manifest_path.exists() {
@@ -746,6 +922,7 @@ fn spawn_popout_window(
     let mut always_on_top = false;
     let mut skip_taskbar = false;
     let mut is_widget = false;
+    let mut manifest_click_through = false;
     let mut telemetry_config: Option<crate::commands::system_cmd::PluginTelemetryConfig> = None;
     let mut entry_file = "index.html".to_string();
 
@@ -754,7 +931,7 @@ fn spawn_popout_window(
             if let Ok(manifest) = serde_json::from_str::<crate::commands::system_cmd::RawPluginManifest>(&content) {
                 let has_explicit_widget = manifest.widget.is_some();
                 let p_type = manifest.plugin_type.as_deref().unwrap_or_default();
-                is_widget = has_explicit_widget || p_type.eq_ignore_ascii_case("widget") || p_type.eq_ignore_ascii_case("skin");
+                is_widget = has_explicit_widget || p_type.eq_ignore_ascii_case("widget");
                 telemetry_config = manifest.telemetry;
 
                 entry_file = if is_widget {
@@ -784,12 +961,18 @@ fn spawn_popout_window(
                     always_on_top = win_cfg.always_on_top;
                     decorations = win_cfg.decorations;
                     skip_taskbar = win_cfg.skip_taskbar;
+                    manifest_click_through = win_cfg.click_through;
                 }
             }
         }
     }
 
     let cfg = crate::system::config::load_config();
+    let is_locked = if is_widget {
+        cfg.widget_click_through.get(plugin_id).copied().unwrap_or(manifest_click_through)
+    } else {
+        false
+    };
     let saved_pos = if is_widget {
         cfg.widget_positions.get(plugin_id).copied()
     } else {
@@ -831,6 +1014,13 @@ fn spawn_popout_window(
         if !decorations {
             window.set_undecorated_shadow(false);
         }
+        if is_locked {
+            use windows::Win32::Foundation::HWND;
+            unsafe {
+                let hwnd = HWND(window.hwnd() as *mut _);
+                click_through::set_window_tree_click_through(hwnd, true);
+            }
+        }
     }
 
     window.set_visible(true);
@@ -857,6 +1047,14 @@ fn spawn_popout_window(
         .build(&window)
         .map_err(|e| format!("Failed to build wry WebView: {:?}", e))?;
 
+    if is_locked {
+        #[cfg(target_os = "windows")]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            click_through::spawn_watchdog_passes(window.hwnd() as isize, true);
+        }
+    }
+
     if !is_widget {
         window.set_focus();
     }
@@ -880,7 +1078,7 @@ fn spawn_popout_window(
         crate::system::telemetry::register_consumer(plugin_id, &sensors);
     }
 
-    Ok((window, webview))
+    Ok((window, webview, is_locked))
 }
 
 fn spawn_embedded_child(
@@ -1049,5 +1247,20 @@ pub fn shutdown_all() {
     IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
     if let Some(proxy) = PROXY_HOLDER.lock().take() {
         let _ = proxy.send_event(NativeWryMessage::Shutdown);
+    }
+}
+
+pub fn set_popout_click_through(plugin_id: &str, enable: bool) {
+    if let Some(proxy) = get_active_proxy() {
+        let _ = proxy.send_event(NativeWryMessage::SetClickThrough {
+            plugin_id: plugin_id.to_string(),
+            enable,
+        });
+    }
+}
+
+pub fn notify_ctrl_modifier(down: bool) {
+    if let Some(proxy) = get_active_proxy() {
+        let _ = proxy.send_event(NativeWryMessage::CtrlModifier { down });
     }
 }

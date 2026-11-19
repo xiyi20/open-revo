@@ -1,22 +1,25 @@
 import { AppTheme } from "theme.slint";
+export { AppTheme }
 import { DrawerView } from "views/drawer/drawer_view.slint";
 import { FullDashboard } from "shell/full_dashboard.slint";
 import { WaterCoolerDeviceItem } from "views/water/cooler_types.slint";
 import { CustomPluginItem } from "views/plugins/plugins_view.slint";
 import { PluginItemData } from "shell/sidebar.slint";
 import { PowerSchemeItem, UserDataDirInfo, OsdConfigData, UpdateResultData } from "views/system/system_types.slint";
+import { BrfxScriptItem } from "views/lighting/lighting_types.slint";
 
 export component MainWindow inherits Window {
     title: "OpenRevo";
     no-frame: true;
     background: transparent;
+    default-font-family: AppTheme.font_family;
 
     // Invalidate/Redraw tick counter to force software renderer dirty region repaint
     in-out property <int> redraw_tick: 0;
 
     // Expand state: false = Mini Drawer (395x632), true = Full Dashboard (1120x760)
     in-out property <bool> is_expanded: false;
-    in-out property <string> app_version: "v0.9.7";
+    in-out property <string> app_version: "v0.9.8";
     in-out property <string> update_channel: "stable";
     in-out property <string> update_feedback: "";
     in-out property <string> update_feedback_type: "";
@@ -28,8 +31,15 @@ export component MainWindow inherits Window {
     in-out property <int> theme_mode <=> AppTheme.theme_mode;
     in-out property <int> power_mode: 2;        // 1: 办公, 2: 均衡, 3: 狂暴, 4: 极客调校
     in-out property <string> gpu_mode: "dgpu";  // "igpu" | "hybrid" | "dgpu"
+    in-out property <bool> is_tri_mode: true;
+    in-out property <bool> is_safety_locked: false;
+    in-out property <bool> is_intel: true;
+    in-out property <string> igpu_lock_reason: "";
     in-out property <int> refresh_rate: 240;    // 60, 144, 240
     in-out property <bool> auto_min_hz: true;
+    in-out property <int> min_refresh_rate: 60;
+    in-out property <int> max_refresh_rate: 240;
+    in-out property <[int]> intermediate_rates: [144];
     in-out property <int> brightness: 76;       // 0 - 100
     in-out property <string> kbd_effect: "极客波浪";
     in-out property <string> kbd_color_name: "自定义";
@@ -51,6 +61,21 @@ export component MainWindow inherits Window {
     in-out property <bool> sleep_deep_sleep: false;
     in-out property <bool> sleep_hibernate_30m: false;
     in-out property <bool> sleep_auto_office: false;
+    in-out property <bool> turbo_submode_supported: false;
+    in-out property <bool> turbo_silent: false;
+    // 狂暴档右上角 GPU OC 胶囊的实时状态（core/mem 任一非零为开）
+    in-out property <bool> gpu_oc_on: false;
+    in-out property <bool> has_fan_boost: true;
+    in-out property <bool> is_bld_fan_lock: false;
+    in-out property <int> bld_fan_rpm: 5800;
+    in-out property <bool> has_water_cooler: false;
+    in-out property <bool> has_win_lock: true;
+    in-out property <bool> has_fn_lock: true;
+    in-out property <bool> miniled_supported: false;
+    in-out property <bool> miniled_enabled: false;
+
+    callback toggle_miniled();
+    callback open_log_file();
 
     // Telemetry
     in-out property <int> cpu_temp: 64;
@@ -67,6 +92,8 @@ export component MainWindow inherits Window {
 
     in-out property <int> cpu_rpm: 2746;
     in-out property <int> gpu_rpm: 2635;
+    in-out property <string> telemetry_total_label: "双烤合计:";
+    in-out property <string> telemetry_total_watts: "--";
 
     in-out property <string> vram_text: "1.7 / 16.0 GB";
     in-out property <int> vram_mhz: 810;
@@ -114,6 +141,8 @@ export component MainWindow inherits Window {
     callback reload_plugins();
     in-out property <bool> keep_awake: false;
     in-out property <bool> autostart: false;
+    in-out property <bool> oem_installed: false;
+    in-out property <bool> oem_running: false;
     in-out property <string> custom_status_text: "MECHREVO Gaming Laptop";
 
     // Model Platform Props
@@ -129,13 +158,23 @@ export component MainWindow inherits Window {
     in-out property <[string]> preset_names: ["办公静音", "均衡电竞", "狂暴极致"];
     in-out property <int> temp_wall: 95;
     in-out property <bool> temp_wall_enabled: true;
+    in-out property <int> temp_wall_min: 85;
     in-out property <int> temp_wall_max: 95;
+    in-out property <int> max_temp_wall: 100;
+    in-out property <int> min_pl: 15;
+    in-out property <int> pl4_margin: 20;
     in-out property <int> pl1: 75;
     in-out property <int> pl1_max: 230;
+    in-out property <int> min_max_pl1: 90;
+    in-out property <int> max_max_pl1: 255;
     in-out property <int> pl2: 75;
     in-out property <int> pl2_max: 230;
+    in-out property <int> min_max_pl2: 105;
+    in-out property <int> max_max_pl2: 255;
     in-out property <int> pl4: 126;
     in-out property <int> pl4_max: 275;
+    in-out property <int> min_max_pl4: 155;
+    in-out property <int> max_max_pl4: 280;
     in-out property <bool> bios_oc_enabled: true;
     in-out property <string> bios_oc_desc: "同步解锁 CPU 与内存超频菜单";
     in-out property <string> bios_oc_btn_text: "关闭";
@@ -145,10 +184,25 @@ export component MainWindow inherits Window {
     in-out property <bool> super_perf: true;
     in-out property <int> core_offset: 0;
     in-out property <int> mem_offset: 0;
+    in-out property <int> gpu_offset_step: 5;
+    in-out property <int> gpu_core_offset_max: 250;
+    in-out property <int> gpu_mem_offset_max: 1000;
     in-out property <bool> db_enabled: true;
     in-out property <int> db_watts: 25;
     in-out property <int> base_tgp: 150;
+    in-out property <bool> supports_ctgp: false;
+    in-out property <bool> ctgp_enabled: false;
+    in-out property <int> ctgp_watts: 115;
+    in-out property <int> ctgp_floor_watts: 50;
+    in-out property <int> ctgp_max_watts: 115;
+    in-out property <int> max_db_watts: 25;
+    in-out property <bool> is_mode_locked: false;
 
+    in-out property <bool> fan_custom_curve: true;
+    in-out property <bool> single_fan_channel: false;
+    in-out property <string> fan_boost_mode: "none";
+    in-out property <bool> is_direct_clamp: false;
+    in-out property <int> fan_min_duty: 0;
     in-out property <bool> smooth_transition: true;
     in-out property <string> smooth_time: "300ms";
     in-out property <bool> fan_isolated_output: true;
@@ -186,9 +240,11 @@ export component MainWindow inherits Window {
     callback tuning_change_mem_offset(int);
     callback tuning_toggle_db();
     callback tuning_change_db_watts(int);
+    callback tuning_change_ctgp_watts(int);
 
     callback tuning_toggle_smooth();
     callback tuning_toggle_isolated();
+    callback tuning_change_smooth_time(string);
     callback tuning_toggle_link();
     callback tuning_select_fan_tab(int);
     callback tuning_adjust_point(int, int);
@@ -199,7 +255,9 @@ export component MainWindow inherits Window {
 
     // --- Callbacks to Rust host ---
     callback power_mode_clicked(int);
-    callback gpu_mode_clicked(string);
+    callback apply_turbo_silent(bool);
+    callback toggle_gpu_oc();
+    callback gpu_mode_clicked(string, bool);
     callback refresh_rate_switched(int);
     callback auto_min_hz_toggled();
     callback brightness_changed(int);
@@ -208,6 +266,8 @@ export component MainWindow inherits Window {
     callback kbd_more_clicked();
     callback battery_limit_clicked(int);
     callback fan_boost_toggled();
+    callback bld_fan_lock_toggled(int);
+    callback bld_fan_rpm_changed(int);
     callback wifi_toggled();
     callback bt_toggled();
     callback touchpad_toggled();
@@ -279,7 +339,7 @@ export component MainWindow inherits Window {
     // GPU Boost & Overclocking Preferences
     in-out property <bool> balanced_db_enabled: true;
     in-out property <int> oc_core_mhz: 105;
-    in-out property <int> oc_mem_mhz: 500;
+    in-out property <int> oc_mem_mhz: 0;
     in-out property <string> oc_save_hint: "";
 
     callback toggle_balanced_db(bool);
@@ -376,6 +436,23 @@ export component MainWindow inherits Window {
     in-out property <string> kb_color_hex: "#6366F1";
     in-out property <color> kb_color: #6366f1;
 
+    in-out property <[BrfxScriptItem]> custom_scripts: [];
+    in-out property <string> custom_script_id: "kamehameha";
+    in-out property <string> custom_script_name: "龟派气功 vs 终极闪光 (Kamehameha)";
+    in-out property <string> custom_script_file_name: "kamehameha.brfx";
+    in-out property <string> custom_script_author: "OpenRevo Community";
+    in-out property <string> custom_script_desc: "";
+    in-out property <int> custom_speed_x10: 12;
+    in-out property <int> custom_scale_pct: 100;
+    in-out property <bool> custom_reactive: false;
+    in-out property <bool> custom_is_marquee: false;
+    in-out property <string> custom_marquee_text: "I LOVE OPEN-REVO";
+    in-out property <int> custom_default_speed_x10: 12;
+    in-out property <int> custom_default_scale_pct: 100;
+    in-out property <int> custom_default_direction: 0;
+    in-out property <bool> custom_default_reactive: false;
+    in-out property <string> custom_default_color_hex: "#00F0FF";
+
     in-out property <bool> lb_enabled: true;
     in-out property <int> lb_effect: 3;
     in-out property <int> lb_brightness: 3;
@@ -417,6 +494,13 @@ export component MainWindow inherits Window {
     callback set_kb_brightness(int);
     callback set_kb_speed(int);
     callback set_kb_color(string, color);
+    callback select_custom_script_id(string);
+    callback refresh_custom_scripts();
+    callback view_custom_script_source(string);
+    callback import_custom_script();
+    callback export_custom_script(string);
+    callback update_custom_tuning(int, int, int, bool, string, string);
+    callback reset_custom_tuning();
     callback set_drawer_kbd_effect(int, bool);
     callback set_drawer_kbd_color(string, color);
     callback set_drawer_kbd_brightness(int);
@@ -496,6 +580,9 @@ export component MainWindow inherits Window {
     callback toggle_fullscreen_clicked();
     callback toggle_theme_clicked();
     callback open_sponsor_clicked();
+    in-out property <bool> sponsor_link_copied: false;
+    callback open_github();
+    callback copy_sponsor_info();
     callback open_custom_tuning();
     callback select_monitor_index(int);
     callback minimize_clicked();
@@ -515,8 +602,12 @@ export component MainWindow inherits Window {
         app_version: root.app_version;
         power_mode: root.power_mode;
         gpu_mode: root.gpu_mode;
+        is_tri_mode: root.is_tri_mode;
         refresh_rate: root.refresh_rate;
         auto_min_hz: root.auto_min_hz;
+        min_refresh_rate: root.min_refresh_rate;
+        max_refresh_rate: root.max_refresh_rate;
+        intermediate_rates: root.intermediate_rates;
         monitor_name: root.monitor_name;
         has_secondary_monitor: root.has_secondary_monitor;
         primary_monitor_name: root.primary_monitor_name;
@@ -533,6 +624,11 @@ export component MainWindow inherits Window {
         battery_limit: root.battery_limit;
         is_ac_online: root.is_ac_online;
         is_power_mode_restricted: root.is_power_mode_restricted;
+        is_thin_and_light: root.is_thin_and_light;
+        turbo_submode_supported: root.turbo_submode_supported;
+        turbo_silent: root.turbo_silent;
+        gpu_oc_on: root.gpu_oc_on;
+        has_fan_boost: root.has_fan_boost;
 
         cpu_temp: root.cpu_temp;
         cpu_rpm: root.cpu_rpm;
@@ -545,10 +641,19 @@ export component MainWindow inherits Window {
         win_locked: root.win_locked;
         keep_awake: root.keep_awake;
         autostart: root.autostart;
+        oem_installed: root.oem_installed;
+        oem_running: root.oem_running;
         custom_status_text: root.custom_status_text;
 
         power_mode_clicked(m) => { root.power_mode_clicked(m); }
-        gpu_mode_clicked(m) => { root.gpu_mode_clicked(m); }
+        apply_turbo_silent(silent) => { root.apply_turbo_silent(silent); }
+        toggle_gpu_oc => { root.toggle_gpu_oc(); }
+        gpu_mode_clicked(m, r) => { root.gpu_mode_clicked(m, r); }
+        open_gpu_page => {
+            root.active_tab = 1;
+            root.is_expanded = true;
+            root.expand_dashboard_clicked();
+        }
         refresh_rate_switched(hz) => { root.refresh_rate_switched(hz); }
         auto_min_hz_toggled => { root.auto_min_hz_toggled(); }
         select_monitor_index(idx) => { root.select_monitor_index(idx); }
@@ -639,8 +744,12 @@ export component MainWindow inherits Window {
         gpu_usage: root.gpu_usage;
         gpu_name: root.gpu_name;
         gpu_mode <=> root.gpu_mode;
+        is_tri_mode: root.is_tri_mode;
+        is_safety_locked: root.is_safety_locked;
+        is_intel: root.is_intel;
+        igpu_lock_reason: root.igpu_lock_reason;
         brightness <=> root.brightness;
-        gpu_mode_clicked(m) => { root.gpu_mode_clicked(m); }
+        gpu_mode_clicked(m, r) => { root.gpu_mode_clicked(m, r); }
         brightness_changed(b) => { root.brightness_changed(b); }
 
         tuning_enabled <=> root.tuning_enabled;
@@ -687,6 +796,9 @@ export component MainWindow inherits Window {
         cloud_icc_hit_profiles: root.cloud_icc_hit_profiles;
         cloud_icc_selected_profile_idx <=> root.cloud_icc_selected_profile_idx;
         cloud_icc_toast: root.cloud_icc_toast;
+        miniled_supported: root.miniled_supported;
+        miniled_enabled: root.miniled_enabled;
+        toggle_miniled => { root.toggle_miniled(); }
 
         open_cloud_icc => { root.open_cloud_icc(); }
         refresh_cloud_icc_identity => { root.refresh_cloud_icc_identity(); }
@@ -698,6 +810,9 @@ export component MainWindow inherits Window {
         oc_core_mhz <=> root.oc_core_mhz;
         oc_mem_mhz <=> root.oc_mem_mhz;
         oc_save_hint: root.oc_save_hint;
+        turbo_submode_supported: root.turbo_submode_supported;
+        turbo_silent: root.turbo_silent;
+        gpu_oc_on: root.gpu_oc_on;
 
         toggle_balanced_db(en) => { root.toggle_balanced_db(en); }
         change_oc_core(val) => { root.change_oc_core(val); }
@@ -706,6 +821,8 @@ export component MainWindow inherits Window {
 
         cpu_rpm: root.cpu_rpm;
         gpu_rpm: root.gpu_rpm;
+        telemetry_total_label: root.telemetry_total_label;
+        telemetry_total_watts: root.telemetry_total_watts;
 
         vram_text: root.vram_text;
         vram_mhz: root.vram_mhz;
@@ -717,6 +834,8 @@ export component MainWindow inherits Window {
         power_target_text: root.power_target_text;
         is_power_mode_restricted: root.is_power_mode_restricted;
         set_power_mode(m) => { root.power_mode_clicked(m); }
+        apply_turbo_silent(silent) => { root.apply_turbo_silent(silent); }
+        toggle_gpu_oc => { root.toggle_gpu_oc(); }
         open_custom_tuning => { root.open_custom_tuning(); }
 
         battery_percent: root.battery_percent;
@@ -742,6 +861,9 @@ export component MainWindow inherits Window {
         select_battery_mode(m) => { root.select_battery_mode(m); }
 
         fan_boost: root.fan_boost;
+        has_fan_boost: root.has_fan_boost;
+        is_bld_fan_lock: root.is_bld_fan_lock;
+        bld_fan_rpm <=> root.bld_fan_rpm;
         auto_min_hz: root.auto_min_hz;
         refresh_rate: root.refresh_rate;
         monitor_name: root.monitor_name;
@@ -751,6 +873,8 @@ export component MainWindow inherits Window {
         primary_monitor_name: root.primary_monitor_name;
         secondary_monitor_name: root.secondary_monitor_name;
         toggle_fan_boost => { root.fan_boost_toggled(); }
+        toggle_bld_fan_lock(rpm) => { root.bld_fan_lock_toggled(rpm); }
+        change_bld_fan_rpm(rpm) => { root.bld_fan_rpm_changed(rpm); }
         toggle_auto_min_hz => { root.auto_min_hz_toggled(); }
         switch_hz(hz) => { root.refresh_rate_switched(hz); }
         select_monitor_index(idx) => { root.select_monitor_index(idx); }
@@ -777,17 +901,28 @@ export component MainWindow inherits Window {
         turn_off_screen => { root.turn_off_screen_clicked(); }
 
         // Tuning Props
-                preset_ids <=> root.preset_ids;
+        active_preset_name <=> root.active_preset_name;
+        preset_ids <=> root.preset_ids;
         preset_names <=> root.preset_names;
         temp_wall <=> root.temp_wall;
         temp_wall_enabled <=> root.temp_wall_enabled;
+        temp_wall_min <=> root.temp_wall_min;
         temp_wall_max <=> root.temp_wall_max;
+        max_temp_wall <=> root.max_temp_wall;
+        min_pl <=> root.min_pl;
+        pl4_margin <=> root.pl4_margin;
         pl1 <=> root.pl1;
         pl1_max <=> root.pl1_max;
+        min_max_pl1 <=> root.min_max_pl1;
+        max_max_pl1 <=> root.max_max_pl1;
         pl2 <=> root.pl2;
         pl2_max <=> root.pl2_max;
+        min_max_pl2 <=> root.min_max_pl2;
+        max_max_pl2 <=> root.max_max_pl2;
         pl4 <=> root.pl4;
         pl4_max <=> root.pl4_max;
+        min_max_pl4 <=> root.min_max_pl4;
+        max_max_pl4 <=> root.max_max_pl4;
         bios_oc_enabled <=> root.bios_oc_enabled;
         bios_oc_desc <=> root.bios_oc_desc;
         bios_oc_btn_text <=> root.bios_oc_btn_text;
@@ -797,9 +932,25 @@ export component MainWindow inherits Window {
         super_perf <=> root.super_perf;
         core_offset <=> root.core_offset;
         mem_offset <=> root.mem_offset;
+        gpu_offset_step <=> root.gpu_offset_step;
+        gpu_core_offset_max <=> root.gpu_core_offset_max;
+        gpu_mem_offset_max <=> root.gpu_mem_offset_max;
         db_enabled <=> root.db_enabled;
         db_watts <=> root.db_watts;
         base_tgp <=> root.base_tgp;
+        supports_ctgp <=> root.supports_ctgp;
+        ctgp_enabled <=> root.ctgp_enabled;
+        ctgp_watts <=> root.ctgp_watts;
+        ctgp_floor_watts <=> root.ctgp_floor_watts;
+        ctgp_max_watts <=> root.ctgp_max_watts;
+        max_db_watts <=> root.max_db_watts;
+        is_mode_locked <=> root.is_mode_locked;
+
+        fan_custom_curve <=> root.fan_custom_curve;
+        single_fan_channel <=> root.single_fan_channel;
+        fan_boost_mode <=> root.fan_boost_mode;
+        is_direct_clamp <=> root.is_direct_clamp;
+        fan_min_duty <=> root.fan_min_duty;
 
         smooth_transition <=> root.smooth_transition;
         smooth_time <=> root.smooth_time;
@@ -871,18 +1022,29 @@ export component MainWindow inherits Window {
         tuning_change_db_watts(w) => {
             root.tuning_change_db_watts(w);
         }
+        tuning_change_ctgp_watts(w) => {
+            root.tuning_change_ctgp_watts(w);
+        }
 
         tuning_toggle_smooth => {
             root.smooth_transition = !root.smooth_transition;
             root.tuning_toggle_smooth();
         }
+        tuning_change_smooth_time(st) => {
+            root.smooth_time = st;
+            root.tuning_change_smooth_time(st);
+        }
         tuning_toggle_isolated => {
-            root.fan_isolated_output = !root.fan_isolated_output;
-            root.tuning_toggle_isolated();
+            if !root.single_fan_channel {
+                root.fan_isolated_output = !root.fan_isolated_output;
+                root.tuning_toggle_isolated();
+            }
         }
         tuning_toggle_link => {
-            root.fan_linked = !root.fan_linked;
-            root.tuning_toggle_link();
+            if !root.single_fan_channel {
+                root.fan_linked = !root.fan_linked;
+                root.tuning_toggle_link();
+            }
         }
         tuning_select_fan_tab(tab) => {
             root.active_fan_tab = tab;
@@ -916,6 +1078,9 @@ export component MainWindow inherits Window {
         minimize_clicked => { root.minimize_clicked(); }
         close_clicked => { root.close_clicked(); }
         open_sponsor => { root.open_sponsor_clicked(); }
+        sponsor_link_copied <=> root.sponsor_link_copied;
+        open_github => { root.open_github(); }
+        copy_sponsor_info => { root.copy_sponsor_info(); }
 
         // Lighting Studio Connections
         lighting_sub_tab <=> root.lighting_sub_tab;
@@ -946,6 +1111,22 @@ export component MainWindow inherits Window {
         kb_speed <=> root.kb_speed;
         kb_color_hex <=> root.kb_color_hex;
         kb_color <=> root.kb_color;
+        custom_scripts: root.custom_scripts;
+        custom_script_id <=> root.custom_script_id;
+        custom_script_name <=> root.custom_script_name;
+        custom_script_file_name <=> root.custom_script_file_name;
+        custom_script_author <=> root.custom_script_author;
+        custom_script_desc <=> root.custom_script_desc;
+        custom_speed_x10 <=> root.custom_speed_x10;
+        custom_scale_pct <=> root.custom_scale_pct;
+        custom_reactive <=> root.custom_reactive;
+        custom_is_marquee <=> root.custom_is_marquee;
+        custom_marquee_text <=> root.custom_marquee_text;
+        custom_default_speed_x10: root.custom_default_speed_x10;
+        custom_default_scale_pct: root.custom_default_scale_pct;
+        custom_default_direction: root.custom_default_direction;
+        custom_default_reactive: root.custom_default_reactive;
+        custom_default_color_hex: root.custom_default_color_hex;
 
         lb_enabled <=> root.lb_enabled;
         lb_effect <=> root.lb_effect;
@@ -987,6 +1168,13 @@ export component MainWindow inherits Window {
         set_kb_brightness(b) => { root.set_kb_brightness(b); }
         set_kb_speed(s) => { root.set_kb_speed(s); }
         set_kb_color(hex, c) => { root.set_kb_color(hex, c); }
+        select_custom_script_id(id) => { root.select_custom_script_id(id); }
+        refresh_custom_scripts() => { root.refresh_custom_scripts(); }
+        view_custom_script_source(fn) => { root.view_custom_script_source(fn); }
+        import_custom_script() => { root.import_custom_script(); }
+        export_custom_script(id) => { root.export_custom_script(id); }
+        update_custom_tuning(sp, sc, dir, rx, col, txt) => { root.update_custom_tuning(sp, sc, dir, rx, col, txt); }
+        reset_custom_tuning() => { root.reset_custom_tuning(); }
 
         toggle_lb_enabled => { root.toggle_lb_enabled(); }
         set_lb_effect(eff) => { root.set_lb_effect(eff); }
@@ -1098,6 +1286,7 @@ export component MainWindow inherits Window {
         show_migrate_modal <=> root.show_migrate_modal;
         migrating_data: root.migrating_data;
         open_user_data_dir => { root.open_user_data_dir(); }
+        open_log_file => { root.open_log_file(); }
         confirm_clear_user_data => { root.confirm_clear_user_data(); }
         confirm_migrate_user_data(path) => { root.confirm_migrate_user_data(path); }
 

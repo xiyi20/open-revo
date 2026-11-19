@@ -22,6 +22,7 @@ extern "system" {
 
 static WIN_KEY_LOCKED: AtomicBool = AtomicBool::new(false);
 static WIN_PHYSICALLY_DOWN: AtomicBool = AtomicBool::new(false);
+static CTRL_PHYSICALLY_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static HOOK_STATE_LOCK: Mutex<()> = Mutex::new(());
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
@@ -145,6 +146,19 @@ unsafe extern "system" fn low_level_keyboard_proc(
             return CallNextHookEx(None, n_code, w_param, l_param);
         }
 
+        // Global Ctrl modifier key monitor for desktop widgets temporary drag/unlock preview
+        if vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0 {
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if !CTRL_PHYSICALLY_DOWN.swap(true, Ordering::SeqCst) {
+                    notify_ctrl_modifier_state(true);
+                }
+            } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                if CTRL_PHYSICALLY_DOWN.swap(false, Ordering::SeqCst) {
+                    notify_ctrl_modifier_state(false);
+                }
+            }
+        }
+
         // 1. Win Key Lock Software Interception
         if WIN_KEY_LOCKED.load(Ordering::SeqCst) {
             if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
@@ -175,6 +189,43 @@ unsafe extern "system" fn low_level_keyboard_proc(
         // 0. Interactive lighting keystroke ingestion (0ms lock-free event push)
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             crate::driver::streamer::tracker::push_interactive_key_event(vk as i32);
+
+            // 0.05 Chassis Hardware Radio / Airplane Mode Hotkey (VK_F21 = 132)
+            // NOTE: VK_F24 (135) with Ctrl+Win is the official Microsoft Windows Precision Touchpad (PTP)
+            // toggle shortcut sent by laptop keyboard firmware on Fn+F5.
+            // It MUST NEVER be treated as a radio/Wi-Fi hotkey, otherwise Fn+F5 toggles Wi-Fi unexpectedly!
+            if vk == 132 {
+                static LAST_RADIO_VK: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+                let should_fire = {
+                    let mut last = LAST_RADIO_VK.lock().unwrap();
+                    let ok = match *last {
+                        Some(t) => t.elapsed() >= std::time::Duration::from_millis(400),
+                        None => true,
+                    };
+                    if ok { *last = Some(Instant::now()); }
+                    ok
+                };
+                if should_fire {
+                    let current_wifi = crate::system::switches::radio::get_realtime_wifi_state()
+                        .unwrap_or_else(|| crate::system::config::load_config().wifi_enabled);
+                    let next_wifi = !current_wifi;
+                    crate::log_info!("HOOKS", "Hardware Radio key (VK={}) detected! Toggling Wi-Fi: {} -> {}", vk, current_wifi, next_wifi);
+                    let _ = crate::system::device_switches::set_switch("wifi", next_wifi);
+                    crate::system::osd_window::show_device_switch("wifi", next_wifi);
+                    crate::system::slint_window::send_slint_ipc_message(serde_json::json!({
+                        "action": "sync_state",
+                        "wifi_enabled": next_wifi
+                    }));
+                    if let Some(app) = APP_HANDLE.get() {
+                        crate::system::osd_window::wake_osd_if_enabled(app);
+                        let _ = app.emit("wifi-state-changed", next_wifi);
+                        let _ = app.emit_to("main", "wifi-state-changed", next_wifi);
+                        let _ = app.emit_to("osd", "wifi-state-changed", next_wifi);
+                        crate::system::native_wry::broadcast_event("wifi-state-changed", &serde_json::json!(next_wifi));
+                    }
+                    return LRESULT(1);
+                }
+            }
 
             // 0.1 Universal Shortcut Bus (Route 2: Hardware & System Shortcut Dispatch)
             if let Some(app) = APP_HANDLE.get() {
@@ -354,4 +405,9 @@ pub fn set_win_key_locked(locked: bool) {
         WIN_PHYSICALLY_DOWN.store(false, Ordering::SeqCst);
     }
     ensure_hook_running();
+}
+
+fn notify_ctrl_modifier_state(down: bool) {
+    crate::system::native_wry::notify_ctrl_modifier(down);
+    crate::system::slint_window::actions::plugins::broadcast_ctrl_modifier_to_slint_widgets(down);
 }
