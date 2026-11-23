@@ -576,7 +576,7 @@
         <button class="preset-btn" onclick="applyPreset(850, 2250, '极致低温 (850mV)')">
           ❄️ 极致低温 (850mV @ 2250MHz)
         </button>
-        <button class="preset-btn active" onclick="applyPreset(875, 2450, '黄金甜点 (875mV)')">
+        <button class="preset-btn" onclick="applyPreset(875, 2450, '黄金甜点 (875mV)')">
           ⚡ 黄金甜点 (875mV @ 2450MHz)
         </button>
         <button class="preset-btn" onclick="applyPreset(900, 2600, '极客能效 (900mV)')">
@@ -656,8 +656,12 @@
   <script>
     const PLUGIN_ID = 'gpu-curve-tuner';
     const LOCAL_STORAGE_KEY = 'openrevo_plugin_gpu_curve_tuner_cfg';
-    const DELTA_MIN = -500;
-    const DELTA_MAX = 300; // 与底层 nvapi.rs 严格对齐 (-500 ~ +300 MHz)
+    // [极客自由度配置 / DIY Tuner Config]
+    // 默认最大允许单点向上超频幅度 (+500MHz)，向下压降幅度 (-1000MHz)。
+    // 追求极致性能的玩家可直接用记事本打开本文件，自由修改 DELTA_MAX（如改为 600、800 或更大），
+    // 底层 NVAPI 驱动已全面解除安全硬上限限制，完全尊重玩家自由意志。
+    const DELTA_MIN = -1000;
+    const DELTA_MAX = 500;
     const HIT_PX = 14;     // 判定半径 (像素)
 
     // --- State Storage ---
@@ -701,6 +705,12 @@
 
     // --- WatcherHub Background Guard Synchronization ---
     async function syncWatcherToHost() {
+      // 官方范式教学：
+      // 1. 基线开机守护规则已在 manifest.json 的 watchers 中进行声明式定义；
+      //    宿主微内核在开机引导阶段（bootstrap_enabled_plugins）会自动扫描并挂载，
+      //    确保无需手动点开本页面，系统冷启动即可完成 0MB Webview 占用的显卡降压下发；
+      // 2. 当用户在 UI 界面交互微调了锚点或时钟偏移时，前端通过动态向微内核事件中心同步 Watcher，
+      //    微内核会自动持久化存储至 custom_watchers.json，彻底摆脱开机前台依赖！
       try {
         if (!STATE.isAvailable) return;
 
@@ -735,29 +745,43 @@
           });
         }
 
-        if (actions.length === 0) return;
+        const isEnabled = actions.length > 0 && STATE.activeMode !== '出厂默认';
+        const watchers = [];
 
-        const watcherDef = {
-          id: 'gpu-undervolt-guard',
-          name: '微内核显卡降压超频自愈守护',
-          plugin_id: PLUGIN_ID,
-          enabled: true,
-          cooldown_ms: 5000,
-          condition: {
-            type: 'power_event',
-            event: 'ac_connected'
-          },
-          actions: actions
-        };
-
-        if (window.OpenRevo && typeof window.OpenRevo.registerWatcher === 'function') {
-          await window.OpenRevo.registerWatcher(watcherDef);
-        } else if (window.parent && window.parent.__OPENREVO_BRIDGE__ && typeof window.parent.__OPENREVO_BRIDGE__.registerWatcher === 'function') {
-          await window.parent.__OPENREVO_BRIDGE__.registerWatcher(watcherDef);
-        } else {
-          await rpc('register_custom_watcher', { watcher: watcherDef });
+        if (isEnabled) {
+          watchers.push({
+            id: 'gpu-undervolt-guard',
+            name: '微内核显卡降压超频自愈守护 (开机、电源接入与模式切换)',
+            plugin_id: PLUGIN_ID,
+            enabled: true,
+            cooldown_ms: 1000,
+            when: {
+              type: 'any',
+              conditions: [
+                { type: 'startup' },
+                { type: 'power_event', event: 'ac_connected' },
+                { type: 'power_event', event: 'mode_switched' }
+              ]
+            },
+            actions: actions
+          });
         }
-        document.getElementById('statStorageHint').textContent = '已保存并同步至微内核看门狗 (开机自启生效)';
+
+        if (window.OpenRevo && typeof window.OpenRevo.setPluginWatchers === 'function') {
+          await window.OpenRevo.setPluginWatchers(PLUGIN_ID, watchers);
+        } else if (window.parent && window.parent.__OPENREVO_BRIDGE__ && typeof window.parent.__OPENREVO_BRIDGE__.setPluginWatchers === 'function') {
+          await window.parent.__OPENREVO_BRIDGE__.setPluginWatchers(PLUGIN_ID, watchers);
+        } else {
+          await rpc('set_plugin_watchers', { pluginId: PLUGIN_ID, watchers });
+        }
+
+        const hintEl = document.getElementById('statStorageHint');
+        if (hintEl) {
+          hintEl.textContent = isEnabled
+            ? '已保存并同步至微内核沙盒 (开机与唤醒0MB常驻生效)'
+            : '已恢复出厂并同步关闭微内核看门狗';
+        }
+        console.log('[WatcherSync] 成功原子化同步显卡 Watcher 至微内核沙盒:', watchers);
       } catch (err) {
         console.warn('[WatcherSync] 同步 Watcher 到宿主事件中心失败:', err);
       }
@@ -798,6 +822,7 @@
           document.getElementById('inputTargetFreq').value = STATE.targetFreq;
           document.getElementById('statModeText').textContent = STATE.activeMode;
           document.getElementById('statStorageHint').textContent = '已恢复 plugin_storage 方案';
+          updatePresetButtons(STATE.activeMode);
           refreshSnapshotButton();
 
           log(`[*] 成功从 plugin_storage 恢复持久化方案: ${STATE.activeMode} (${STATE.targetVolt}mV @ ${STATE.targetFreq}MHz)`);
@@ -908,16 +933,22 @@
       document.getElementById('statMemOffset').textContent = (STATE.memOffset >= 0 ? '+' : '') + STATE.memOffset + ' MHz';
     }
 
+    // --- Preset Buttons State Helper ---
+    function updatePresetButtons(activeLabel) {
+      document.querySelectorAll('.preset-btn').forEach(btn => {
+        if (activeLabel && btn.textContent.includes(activeLabel)) {
+          btn.classList.add('active');
+        } else {
+          btn.classList.remove('active');
+        }
+      });
+    }
+
     // --- Automatic Undervolt Calculation (Stock-Baseline Idempotent Algorithm) ---
     function applyPreset(volt, freq, label) {
       document.getElementById('inputTargetVolt').value = volt;
       document.getElementById('inputTargetFreq').value = freq;
-      
-      document.querySelectorAll('.preset-btn').forEach(btn => btn.classList.remove('active'));
-      if (window.event && window.event.currentTarget) {
-        window.event.currentTarget.classList.add('active');
-      }
-
+      updatePresetButtons(label);
       calculatePlannedCurve(volt, freq, label);
     }
 
@@ -928,7 +959,7 @@
         log('[-] 请输入合法的目标电压与目标频率');
         return;
       }
-      document.querySelectorAll('.preset-btn').forEach(btn => btn.classList.remove('active'));
+      updatePresetButtons(null);
       calculatePlannedCurve(v, f, `自定义 (${v}mV @ ${f}MHz)`);
     }
 
@@ -1215,6 +1246,7 @@
       if (g && g.canvas) g.canvas.classList.remove('dragging');
 
       if (drag.moved && idx >= 1) {
+        updatePresetButtons(null);
         STATE.activeMode = '手动微调方案';
         document.getElementById('statModeText').textContent = STATE.activeMode;
         const p = STATE.vfPoints[idx];
@@ -1226,7 +1258,6 @@
           STATE.targetFreq = effF;
           document.getElementById('inputTargetVolt').value = STATE.targetVolt;
           document.getElementById('inputTargetFreq').value = STATE.targetFreq;
-          document.querySelectorAll('.preset-btn').forEach(btn => btn.classList.remove('active'));
         }
 
         const modeDesc = isShift ? 'Shift 右侧水平削平锁频' : '单点微调';
@@ -1256,6 +1287,7 @@
       ensurePlannedDeltas();
       pushUndo();
       STATE.plannedDeltas[idx] = 0;
+      updatePresetButtons(null);
       STATE.activeMode = '手动微调方案';
       document.getElementById('statModeText').textContent = STATE.activeMode;
       readout(idx);
@@ -1303,6 +1335,7 @@
       if (typeof STATE.savedSnapshot.target_freq === 'number') STATE.targetFreq = STATE.savedSnapshot.target_freq;
       document.getElementById('inputTargetVolt').value = STATE.targetVolt;
       document.getElementById('inputTargetFreq').value = STATE.targetFreq;
+      updatePresetButtons(null);
       STATE.activeMode = '快照方案';
       document.getElementById('statModeText').textContent = STATE.activeMode;
       drawCurve();
@@ -1314,6 +1347,7 @@
       if (STATE.vfPoints && STATE.vfPoints.length > 0) {
         pushUndo();
         STATE.plannedDeltas = STATE.vfPoints.map(p => p.delta_mhz || 0);
+        updatePresetButtons(null);
         STATE.activeMode = '硬件实时曲线';
         document.getElementById('statModeText').textContent = STATE.activeMode;
         drawCurve();
@@ -1565,6 +1599,7 @@
         STATE.plannedDeltas = null;
         STATE.coreOffset = 0;
         STATE.memOffset = 0;
+        updatePresetButtons(null);
         STATE.activeMode = '出厂默认';
         document.getElementById('statModeText').textContent = '出厂默认';
         log('[✓] 显卡已成功恢复出厂 stock 状态！');
@@ -1656,7 +1691,22 @@
         canvas.addEventListener('dblclick', onDblClick);
       }
 
-      // 4. Register Tauri Event Listener for host-wide clock offset sync
+      // 4. Register Tauri Event Listener for host-wide clock offset sync & mode switch reaffirmation
+      const onModeSwitchedReaffirm = async (mode) => {
+        if (STATE.plannedDeltas && STATE.plannedDeltas.length >= 16 && STATE.activeMode !== '出厂默认') {
+          log(`[⚡] 检测到系统性能模式切换 (模式 ${mode?.payload !== undefined ? mode.payload : mode})，守护引擎正在确保 V/F 曲线锁定...`);
+          // Brief debounce to allow EC/VBIOS power transition and TGP latching to finish
+          await new Promise(r => setTimeout(r, 350));
+          try {
+            await rpc('set_gpu_vf_curve_deltas', { deltasMhz: STATE.plannedDeltas });
+            await refreshHardwareInfo();
+            log('🎉 性能模式切换完成，V/F 降压曲线已自动重新咬合生效！');
+          } catch (err) {
+            console.warn('Mode switch reaffirmation failed:', err);
+          }
+        }
+      };
+
       try {
         if (window.OpenRevo && typeof window.OpenRevo.listen === 'function') {
           window.OpenRevo.listen('gpu-clock-offsets-changed', (event) => {
@@ -1664,15 +1714,17 @@
               onExternalOffsetsChanged(event.payload.core_offset_mhz, event.payload.mem_offset_mhz);
             }
           });
+          window.OpenRevo.listen('physical-mode-switched', onModeSwitchedReaffirm);
         } else if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
           window.__TAURI__.event.listen('gpu-clock-offsets-changed', (event) => {
             if (event.payload) {
               onExternalOffsetsChanged(event.payload.core_offset_mhz, event.payload.mem_offset_mhz);
             }
           });
+          window.__TAURI__.event.listen('physical-mode-switched', onModeSwitchedReaffirm);
         }
       } catch (err) {
-        console.warn('Failed to attach gpu-clock-offsets-changed listener:', err);
+        console.warn('Failed to attach event listeners:', err);
       }
     });
 
