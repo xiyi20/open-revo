@@ -767,6 +767,75 @@ pub fn open_user_data_dir() -> Result<(), String> {
     Ok(())
 }
 
+pub fn apply_locale_change(code: String, app: Option<&tauri::AppHandle>) -> Result<serde_json::Value, String> {
+    let mut cfg = crate::system::config::load_config();
+    cfg.locale = code.clone();
+    let _ = crate::system::config::save_config(&cfg);
+    let bundle = crate::system::i18n::load_locale_bundle(&cfg.locale);
+    let locales = crate::system::i18n::list_available_locales();
+
+    crate::system::slint_window::sync::sync_slint_i18n_tokens(None);
+    crate::system::slint_window::sync::sync_slint_plugins_state();
+    crate::system::slint_window::sync::sync_slint_lighting_state();
+    crate::system::slint_window::sync::sync_slint_tuning_state();
+    crate::system::slint_window::sync::sync_slint_power_targets(cfg.power_mode);
+    crate::system::win32_tray::refresh_tray_tooltip();
+    crate::system::tray::refresh_tauri_tray_locale();
+    crate::system::osd_window::send_osd_i18n_tokens(&bundle);
+    crate::system::native_wry::broadcast_event(
+        "locale-changed",
+        &serde_json::json!({ "locale": cfg.locale }),
+    );
+    if let Some(a) = app {
+        use tauri::Emitter;
+        let _ = a.emit(
+            "locale-changed",
+            serde_json::json!({ "locale": cfg.locale, "bundle": bundle, "available_locales": locales }),
+        );
+    }
+
+    Ok(serde_json::json!({
+        "locale": cfg.locale,
+        "bundle": bundle,
+        "available_locales": locales,
+    }))
+}
+
+#[tauri::command]
+pub fn get_i18n_state() -> Result<serde_json::Value, String> {
+    let cfg = crate::system::config::load_config();
+    let bundle = crate::system::i18n::load_locale_bundle(&cfg.locale);
+    let locales = crate::system::i18n::list_available_locales();
+    Ok(serde_json::json!({
+        "locale": cfg.locale,
+        "bundle": bundle,
+        "available_locales": locales,
+    }))
+}
+
+#[tauri::command]
+pub fn set_locale(code: String, app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    apply_locale_change(code, Some(&app))
+}
+
+#[tauri::command]
+pub fn open_locales_dir() -> Result<String, String> {
+    let dir = crate::system::i18n::ensure_locales_dir()?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(dir.to_string_lossy().to_string())
+            .spawn();
+    }
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn export_i18n_template() -> Result<String, String> {
+    let path = crate::system::i18n::export_i18n_template()?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 pub fn clear_user_data_dir() -> Result<String, String> {
     let dir = crate::system::config::get_config_dir();
@@ -911,12 +980,21 @@ pub struct CustomPluginItem {
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
+pub struct PluginLocaleEntry {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub tab_title: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct RawPluginManifest {
     pub id: Option<String>,
     pub name: Option<String>,
     pub version: Option<String>,
     pub author: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub i18n: Option<std::collections::HashMap<String, PluginLocaleEntry>>,
     #[serde(default, alias = "type", alias = "plugin_type")]
     pub plugin_type: Option<String>,
     pub entry: Option<String>,
@@ -1345,12 +1423,34 @@ pub fn get_custom_plugins() -> Result<Vec<CustomPluginItem>, String> {
                                     "service".to_string()
                                 };
 
-                                let tab_cfg = manifest.tab.clone().or_else(|| {
+                                let locale_entry = manifest.i18n.as_ref().and_then(|map| {
+                                    let loc_lower = cfg.locale.trim().to_lowercase();
+                                    let lang_prefix = loc_lower.split(['-', '_']).next().unwrap_or("");
+                                    map.iter()
+                                        .find(|(k, _)| k.trim().to_lowercase() == loc_lower)
+                                        .or_else(|| map.iter().find(|(k, _)| k.trim().to_lowercase() == lang_prefix))
+                                        .map(|(_, v)| v)
+                                });
+                                let localized_name = locale_entry
+                                    .and_then(|e| e.name.clone())
+                                    .or_else(|| manifest.name.clone());
+                                let localized_desc = locale_entry
+                                    .and_then(|e| e.description.clone())
+                                    .or_else(|| manifest.description.clone());
+                                let localized_tab_title = locale_entry
+                                    .and_then(|e| e.tab_title.clone().or_else(|| e.name.clone()));
+
+                                let tab_cfg = manifest.tab.clone().map(|mut tc| {
+                                    if let Some(ref tt) = localized_tab_title {
+                                        tc.title = Some(tt.clone());
+                                    }
+                                    tc
+                                }).or_else(|| {
                                     if has_tab {
                                         Some(PluginTabConfig {
                                             entry: manifest.entry.clone(),
                                             plugin_type: manifest.plugin_type.clone(),
-                                            title: manifest.name.clone(),
+                                            title: localized_name.clone(),
                                             icon: None,
                                         })
                                     } else {
@@ -1383,10 +1483,10 @@ pub fn get_custom_plugins() -> Result<Vec<CustomPluginItem>, String> {
 
                                 list.push(CustomPluginItem {
                                     id: id.clone(),
-                                    name: manifest.name.unwrap_or_else(|| dir_name.clone()),
+                                    name: localized_name.unwrap_or_else(|| dir_name.clone()),
                                     version: manifest.version.unwrap_or_else(|| "1.0.0".into()),
                                     author: manifest.author.unwrap_or_else(|| "第三方开发者".into()),
-                                    description: manifest.description.unwrap_or_else(|| "无插件描述".into()),
+                                    description: localized_desc.unwrap_or_else(|| "无插件描述".into()),
                                     plugin_type,
                                     enabled,
                                     dir_name: dir_name.clone(),
